@@ -300,7 +300,7 @@ def test_agent_repair_request_requires_matching_pr_and_current_head(
     assert task.record_agent_repair_requested() == {"event_status": "ignored"}
 
 
-def test_no_ci_completion_requires_a_matching_audited_operator_decision():
+def test_no_ci_operator_decision_does_not_authorize_completion():
     unresolved = Task.from_state(
         {
             "workflow_status": "awaiting_human_merge",
@@ -331,4 +331,4 @@ def test_no_ci_completion_requires_a_matching_audited_operator_decision():
     )
 
     assert not unresolved.can_complete()
-    assert resolved.can_complete()
+    assert not resolved.can_complete()

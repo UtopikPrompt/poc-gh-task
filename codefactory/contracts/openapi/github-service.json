@@ -513,7 +513,7 @@
                         "$ref": "#/components/responses/Unauthorized"
                     },
                     "409": {
-                        "$ref": "#/components/responses/ProposalConflict"
+                        "$ref": "#/components/responses/TaskStartConflict"
                     },
                     "503": {
                         "$ref": "#/components/responses/Unavailable"
@@ -806,6 +806,8 @@
                     "status",
                     "attempts",
                     "has_failure",
+                    "ci_readiness_status",
+                    "ci_readiness_error",
                     "pull_request_merged",
                     "ci_status",
                     "ci_complete"
@@ -878,6 +880,27 @@
                     },
                     "has_failure": {
                         "type": "boolean"
+                    },
+                    "ci_readiness_status": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "enum": [
+                            "READY",
+                            "NOT_CONFIGURED",
+                            "UNKNOWN",
+                            null
+                        ],
+                        "description": "Repository CI policy validation result; null means no readiness blocker was recorded."
+                    },
+                    "ci_readiness_error": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "maxLength": 2000,
+                        "description": "Safe actionable repository CI readiness blocker, when present."
                     },
                     "pull_request_merged": {
                         "type": [
@@ -1346,6 +1369,26 @@
                             "properties": {
                                 "detail": {
                                     "type": "string"
+                                }
+                            },
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            },
+            "TaskStartConflict": {
+                "description": "Task activation is blocked when repository CI readiness is NOT_CONFIGURED or UNKNOWN. Readiness failures use a detail string prefixed with CI_READINESS_NOT_CONFIGURED or CI_READINESS_UNKNOWN; task status is not changed.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": [
+                                "detail"
+                            ],
+                            "properties": {
+                                "detail": {
+                                    "type": "string",
+                                    "description": "A task-start blocker or a CI_READINESS_NOT_CONFIGURED / CI_READINESS_UNKNOWN reason."
                                 }
                             },
                             "additionalProperties": true

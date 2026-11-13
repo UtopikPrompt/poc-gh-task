@@ -26,10 +26,9 @@ class FakeGitHub:
     def __init__(self, verified):
         self.verified = verified
         self.marked = []
-        self.resolutions = []
 
     def verify_pull_request_completion(
-        self, repository, number, expected_id, installation_id, no_ci_resolution=None
+        self, repository, number, expected_id, installation_id
     ):
         assert (repository, number, expected_id, installation_id) == (
             "example/project",
@@ -37,7 +36,6 @@ class FakeGitHub:
             "9001",
             654,
         )
-        self.resolutions.append(no_ci_resolution)
         return {"verified": self.verified}
 
     def mark_task_done(self, state, installation_id):
@@ -84,8 +82,8 @@ def test_completion_updates_only_the_mapped_project_item_after_revalidation():
     ]
 
 
-def test_only_matching_audited_no_ci_decision_reaches_verification():
-    github = FakeGitHub(verified=True)
+def test_audited_no_ci_decision_has_no_github_completion_authority():
+    github = FakeGitHub(verified=False)
     complete = GitHubTaskCompletion(store=FakeStore(), github=github)
     resolution = {
         "actor": "verified-owner",
@@ -96,8 +94,11 @@ def test_only_matching_audited_no_ci_decision_reaches_verification():
 
     result = complete("task-1", resolution)
 
-    assert result["completed"] is True
-    assert github.resolutions == [resolution]
+    assert result == {
+        "completed": False,
+        "reason": "merge_or_checks_unverified",
+    }
+    assert github.marked == []
     assert complete("task-1", {**resolution, "pull_request_id": "other"}) == {
         "completed": False,
         "reason": "no_ci_resolution_invalid",

@@ -396,6 +396,7 @@ def test_postgres_workflow_summary_projects_delivery_and_pull_request_status():
                     "created_at": "2026-11-02 12:00:00+00:00",
                     "state": "processed",
                     "attempts": 2,
+                    "last_error": None,
                     "has_failure": False,
                     "repository": "example/project",
                     "pull_request_number": 47,

@@ -21,7 +21,6 @@ class CompletionGitHubAPI(Protocol):
         pull_request_number: int,
         expected_pull_request_id: str,
         installation_id: int,
-        no_ci_resolution: Mapping[str, object] | None = None,
     ) -> Mapping[str, object]: ...
 
     def mark_task_done(
@@ -83,7 +82,6 @@ class GitHubTaskCompletion:
             number,
             pull_request_id,
             installation_id,
-            no_ci_resolution,
         )
         if verification.get("verified") is not True:
             return {"completed": False, "reason": "merge_or_checks_unverified"}

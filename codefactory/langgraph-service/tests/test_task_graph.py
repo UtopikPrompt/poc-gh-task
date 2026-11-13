@@ -217,7 +217,8 @@ def test_no_ci_requires_owner_resolution_and_never_becomes_ci_success():
         "decision": "proceed_without_ci",
         "pull_request_id": "pr-17",
     }
-    assert merged["event_status"] == "completion_requested"
+    assert merged["event_status"] == "ignored_merge_event"
+    assert merged["task_status"] == "ready"
 
 
 def test_missing_external_operation_stops_at_explicit_pending_state():

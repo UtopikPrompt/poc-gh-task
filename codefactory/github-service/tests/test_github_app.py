@@ -1,4 +1,6 @@
 import json
+from base64 import b64encode
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +15,10 @@ from github_service.events import (
     GitHubWebhook,
     ProjectEventConfig,
 )
-from github_service.github_app import GitHubAppClient
+from github_service.github_app import (
+    GitHubAppClient,
+    _workflow_applies_to_default_pr_base,
+)
 from github_service.webhook_service import WebhookService
 
 
@@ -375,12 +380,38 @@ def test_pagination_cannot_redirect_installation_token_to_another_host(tmp_path)
 def test_completion_revalidates_merged_pr_identity_and_current_checks(tmp_path):
     client, _ = _client(tmp_path, httpx.MockTransport(lambda _: httpx.Response(200)))
     try:
-        pull_request = {"id": 9001, "state": "closed", "merged": True}
+        pull_request = {
+            "id": 9001,
+            "state": "closed",
+            "merged": True,
+            "merged_by": {"login": "human-reviewer", "type": "User"},
+            "base": {"ref": "main"},
+        }
+        required_rules = [
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "required"}]},
+            }
+        ]
+
+        class FakeResponse:
+            def __init__(self, value):
+                self.value = value
+
+            def json(self):
+                return self.value
+
         client._sdk_client = lambda *_args, **_kwargs: SimpleNamespace(
             rest=SimpleNamespace(
                 pulls=SimpleNamespace(
                     get=lambda *_args: SimpleNamespace(json=lambda: pull_request)
-                )
+                ),
+                repos=SimpleNamespace(
+                    get_branch_rules=lambda *_args: FakeResponse(required_rules),
+                    get_branch_protection=lambda *_args: FakeResponse(
+                        {"required_status_checks": None}
+                    ),
+                ),
             )
         )
         client.get_pull_request_ci = lambda *_args: {
@@ -391,6 +422,24 @@ def test_completion_revalidates_merged_pr_identity_and_current_checks(tmp_path):
         assert client.verify_pull_request_completion("org/repo", 17, "9001", 654) == {
             "verified": True
         }
+        pull_request["merged_by"] = {"login": "automation[bot]", "type": "Bot"}
+        assert client.verify_pull_request_completion("org/repo", 17, "9001", 654) == {
+            "verified": False
+        }
+        pull_request["merged_by"] = None
+        assert client.verify_pull_request_completion("org/repo", 17, "9001", 654) == {
+            "verified": False
+        }
+        pull_request["merged_by"] = {"login": "human-reviewer", "type": "User"}
+        required_rules[0]["parameters"]["required_status_checks"] = [
+            {"context": "new-required-context"}
+        ]
+        assert client.verify_pull_request_completion("org/repo", 17, "9001", 654) == {
+            "verified": False
+        }
+        required_rules[0]["parameters"]["required_status_checks"] = [
+            {"context": "required"}
+        ]
         assert client.verify_pull_request_completion("org/repo", 17, "wrong", 654) == {
             "verified": False
         }
@@ -412,18 +461,9 @@ def test_completion_revalidates_merged_pr_identity_and_current_checks(tmp_path):
         assert client.verify_pull_request_completion("org/repo", 17, "9001", 654) == {
             "verified": False
         }
-        assert client.verify_pull_request_completion(
-            "org/repo",
-            17,
-            "9001",
-            654,
-            {
-                "actor": "verified-owner",
-                "decided_at": "2026-11-03T12:00:00+00:00",
-                "decision": "proceed_without_ci",
-                "pull_request_id": "9001",
-            },
-        ) == {"verified": True}
+        assert client.verify_pull_request_completion("org/repo", 17, "9001", 654) == {
+            "verified": False
+        }
     finally:
         client.close()
 
@@ -464,6 +504,133 @@ def test_empty_fully_paginated_ci_snapshot_is_complete_but_unavailable(tmp_path)
     }
     assert any(request.url.path.endswith("/check-runs") for request in requests)
     assert any(request.url.path.endswith("/statuses") for request in requests)
+
+
+def test_repository_ci_readiness_requires_applicable_workflow_and_required_checks(
+    tmp_path,
+    monkeypatch,
+):
+    workflow_content = b64encode(
+        b"name: Tests\non:\n  pull_request:\n    branches: [main]\n"
+    ).decode("ascii")
+    rules = [
+        {
+            "type": "required_status_checks",
+            "parameters": {
+                "required_status_checks": [{"context": "tests", "integration_id": 1}]
+            },
+        }
+    ]
+
+    class FakeResponse:
+        def __init__(self, value):
+            self.value = value
+
+        def json(self):
+            return self.value
+
+    class FakeRest:
+        def __init__(self):
+            classic_protection = {"required_status_checks": None}
+            self.repos = SimpleNamespace(
+                get=lambda *_args: FakeResponse({"default_branch": "main"}),
+                get_content=lambda *_args, **_kwargs: FakeResponse(
+                    {"content": workflow_content}
+                ),
+                get_branch_rules=lambda *_args: FakeResponse(rules),
+                get_branch_protection=lambda *_args: FakeResponse(classic_protection),
+            )
+            self.classic_protection = classic_protection
+            self.actions = SimpleNamespace(
+                list_repo_workflows=lambda **_kwargs: None,
+            )
+
+        def paginate(self, *_args, **_kwargs):
+            return [{"state": "active", "path": ".github/workflows/tests.yml"}]
+
+    rest = FakeRest()
+    client, _ = _client(tmp_path, httpx.MockTransport(lambda _request: None))
+    monkeypatch.setattr(
+        client,
+        "_rest_client",
+        lambda *_args, **_kwargs: nullcontext(SimpleNamespace(rest=rest)),
+    )
+    try:
+        assert client.get_repository_ci_readiness("org/repo", 654) == {
+            "status": "READY",
+            "default_branch": "main",
+        }
+
+        rules.clear()
+        not_configured = client.get_repository_ci_readiness("org/repo", 654)
+        assert not_configured["status"] == "NOT_CONFIGURED"
+        assert "required status checks" in not_configured["error"]
+
+        rest.classic_protection["required_status_checks"] = {
+            "contexts": ["legacy-tests"],
+            "checks": [],
+        }
+        assert client.get_repository_ci_readiness("org/repo", 654) == {
+            "status": "READY",
+            "default_branch": "main",
+        }
+    finally:
+        client.close()
+
+
+def test_repository_ci_readiness_reports_missing_permission_as_unknown(
+    tmp_path,
+    monkeypatch,
+):
+    class FakeResponse:
+        def json(self):
+            return {"default_branch": "main"}
+
+    class FakeRest:
+        def __init__(self):
+            self.repos = SimpleNamespace(get=lambda *_args: FakeResponse())
+            self.actions = SimpleNamespace(list_repo_workflows=lambda **_kwargs: None)
+
+        def paginate(self, *_args, **_kwargs):
+            return []
+
+    def deny_rules(*_args):
+        request = httpx.Request("GET", "https://api.github.com/repos/org/repo/rules")
+        httpx.Response(403, request=request).raise_for_status()
+
+    rest = FakeRest()
+    rest.repos.get_branch_rules = lambda *_args: SimpleNamespace(json=lambda: [])
+    rest.repos.get_branch_protection = deny_rules
+    client, _ = _client(tmp_path, httpx.MockTransport(lambda _request: None))
+    monkeypatch.setattr(
+        client,
+        "_rest_client",
+        lambda *_args, **_kwargs: nullcontext(SimpleNamespace(rest=rest)),
+    )
+    try:
+        readiness = client.get_repository_ci_readiness("org/repo", 654)
+    finally:
+        client.close()
+
+    assert readiness["status"] == "UNKNOWN"
+    assert "Administration: read" in readiness["error"]
+    assert "404 may also mean" in readiness["error"]
+
+
+@pytest.mark.parametrize(
+    ("triggers", "expected"),
+    [
+        ("pull_request", True),
+        (["push", "pull_request"], True),
+        ({"pull_request": {"branches": ["main"]}}, True),
+        ({"pull_request": {"branches": ["release/**"]}}, None),
+        ({"pull_request": {"branches": ["release"]}}, False),
+        ({"pull_request": {"paths": ["src/**"]}}, None),
+        ("push", False),
+    ],
+)
+def test_workflow_default_base_applicability_is_conservative(triggers, expected):
+    assert _workflow_applies_to_default_pr_base({"on": triggers}, "main") is expected
 
 
 def test_project_node_id_is_derived_from_resolved_webhook_item():

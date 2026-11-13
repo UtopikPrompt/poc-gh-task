@@ -22,6 +22,7 @@ def _workflow_summary(row: Any) -> dict[str, object]:
     if isinstance(ci_payload, str):
         ci_payload = json.loads(ci_payload)
     ci_status, ci_complete = _ci_summary(ci_payload)
+    ci_readiness_status, ci_readiness_error = _ci_readiness_summary(row["last_error"])
     delivery_status = row["delivery_status"]
     return {
         "task_id": str(row["task_id"]),
@@ -49,10 +50,22 @@ def _workflow_summary(row: Any) -> dict[str, object]:
         }.get(state, "unavailable"),
         "attempts": int(row["attempts"]),
         "has_failure": bool(row["has_failure"]),
+        "ci_readiness_status": ci_readiness_status,
+        "ci_readiness_error": ci_readiness_error,
         "pull_request_merged": True if row["pull_request_merged"] else None,
         "ci_status": ci_status,
         "ci_complete": ci_complete,
     }
+
+
+def _ci_readiness_summary(error: object) -> tuple[str | None, str | None]:
+    if not isinstance(error, str):
+        return None, None
+    for status in ("NOT_CONFIGURED", "UNKNOWN"):
+        prefix = f"CI_READINESS_{status}: "
+        if error.startswith(prefix):
+            return status, error[len(prefix) :]
+    return None, None
 
 
 def _ci_summary(payload: object) -> tuple[str, bool | None]:
@@ -587,7 +600,8 @@ class SQLiteDeliveryStore:
             rows = self._connection.execute(
                 "WITH latest AS ("
                 " SELECT i.task_id, i.delivery_id, i.event_type, i.created_at, i.ordinal, "
-                " o.state, o.attempts, (o.last_error IS NOT NULL) AS has_failure, "
+                " o.state, o.attempts, o.last_error, "
+                " (o.last_error IS NOT NULL) AS has_failure, "
                 " ROW_NUMBER() OVER (PARTITION BY i.task_id "
                 " ORDER BY i.created_at DESC, i.ordinal DESC) AS position "
                 " FROM task_event_inbox i "
@@ -598,7 +612,8 @@ class SQLiteDeliveryStore:
                 " ORDER BY i.created_at DESC, i.ordinal DESC) AS position "
                 " FROM task_event_inbox i WHERE i.event_type = 'ci'"
                 ") SELECT latest.task_id, latest.event_type, latest.created_at, "
-                " latest.state, latest.attempts, latest.has_failure, "
+                " latest.state, latest.attempts, latest.last_error, "
+                " latest.has_failure, "
                 " COALESCE(context.target_repository, pr.repository) AS repository, "
                 " pr.pull_request_number, pr.pull_request_id, latest.delivery_id, "
                 " delivery.state AS delivery_status, ci.payload_json AS ci_payload, "
@@ -1017,7 +1032,8 @@ class PostgresDeliveryStore:
             cursor.execute(
                 "WITH latest AS ("
                 " SELECT i.task_id, i.delivery_id, i.event_type, i.created_at, i.ordinal, "
-                " o.state, o.attempts, (o.last_error IS NOT NULL) AS has_failure, "
+                " o.state, o.attempts, o.last_error, "
+                " (o.last_error IS NOT NULL) AS has_failure, "
                 " ROW_NUMBER() OVER (PARTITION BY i.task_id "
                 " ORDER BY i.created_at DESC, i.ordinal DESC) AS position "
                 " FROM github_service.task_event_inbox i "
@@ -1028,7 +1044,8 @@ class PostgresDeliveryStore:
                 " ORDER BY i.created_at DESC, i.ordinal DESC) AS position "
                 " FROM github_service.task_event_inbox i WHERE i.event_type = 'ci'"
                 ") SELECT latest.task_id, latest.event_type, latest.created_at, "
-                " latest.state, latest.attempts, latest.has_failure, "
+                " latest.state, latest.attempts, latest.last_error, "
+                " latest.has_failure, "
                 " COALESCE(context.target_repository, pr.repository) AS repository, "
                 " pr.pull_request_number, pr.pull_request_id, latest.delivery_id, "
                 " delivery.state AS delivery_status, ci.payload_json AS ci_payload, "

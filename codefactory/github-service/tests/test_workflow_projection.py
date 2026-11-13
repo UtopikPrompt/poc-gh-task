@@ -93,6 +93,8 @@ def test_internal_workflow_projection_exposes_safe_summary_only(tmp_path):
             "status": "failed",
             "attempts": 1,
             "has_failure": True,
+            "ci_readiness_status": None,
+            "ci_readiness_error": None,
             "pull_request_merged": None,
             "ci_status": "unknown",
             "ci_complete": None,
@@ -100,6 +102,54 @@ def test_internal_workflow_projection_exposes_safe_summary_only(tmp_path):
     ]
     assert "private-issue-body-marker" not in response.text
     assert "private-error-detail-marker" not in response.text
+
+
+def test_internal_workflow_projection_exposes_safe_ci_readiness_diagnostic(tmp_path):
+    app = _create_app(tmp_path)
+    reason = (
+        "CI_READINESS_UNKNOWN: GitHub policy endpoints require Administration: read."
+    )
+
+    with TestClient(app) as client:
+        store = app.state.internal_runtime.store
+        store.claim_delivery("readiness-delivery")
+        event_ids = store.enqueue_events(
+            "readiness-delivery",
+            [
+                {
+                    "task_id": "PVTI_readiness-task",
+                    "task_status": "ready",
+                    "event_type": "ready",
+                    "target_repositories": ["example/project"],
+                    "project_owner": "example",
+                    "project_owner_type": "organization",
+                    "project_node_id": "PVT_project-id",
+                    "project_item_id": "PVTI_readiness-task",
+                    "installation_id": 654,
+                }
+            ],
+        )
+        store.complete_delivery("readiness-delivery", {"status": "queued"})
+        claim = store.claim_event()
+        assert claim is not None
+        store.retry_event(
+            event_ids[0],
+            str(claim["claim_token"]),
+            reason,
+            max_attempts=1,
+        )
+        response = client.get(
+            "/internal/management/workflows",
+            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"},
+        )
+
+    assert response.status_code == 200
+    workflow = response.json()["workflows"][0]
+    Draft202012Validator(_workflow_summary_schema()).validate(workflow)
+    assert workflow["ci_readiness_status"] == "UNKNOWN"
+    assert workflow["ci_readiness_error"] == reason.removeprefix(
+        "CI_READINESS_UNKNOWN: "
+    )
 
 
 def test_internal_workflow_projection_includes_observed_ci_and_merge_status(

@@ -1731,6 +1731,8 @@
                     "waiting_for",
                     "attempts",
                     "has_failure",
+                    "ci_readiness_status",
+                    "ci_readiness_error",
                     "pull_request_merged",
                     "ci_status",
                     "ci_complete"
@@ -1818,6 +1820,27 @@
                     },
                     "has_failure": {
                         "type": "boolean"
+                    },
+                    "ci_readiness_status": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "enum": [
+                            "READY",
+                            "NOT_CONFIGURED",
+                            "UNKNOWN",
+                            null
+                        ],
+                        "description": "Repository CI policy validation result; null means no readiness blocker was recorded."
+                    },
+                    "ci_readiness_error": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "maxLength": 2000,
+                        "description": "Safe actionable repository CI readiness blocker, when present."
                     },
                     "pull_request_merged": {
                         "type": [

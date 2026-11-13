@@ -409,7 +409,10 @@ def create_http_app(
         except (ValueError, TypeError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         if result.get("started") is not True:
-            raise HTTPException(status_code=409, detail="task start was not confirmed")
+            raise HTTPException(
+                status_code=409,
+                detail=result.get("reason", "task start was not confirmed"),
+            )
         return result
 
     return app

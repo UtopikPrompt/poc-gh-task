@@ -16,12 +16,67 @@ from githubkit._httpx import httpx
 from githubkit.auth import AppAuthStrategy
 from githubkit.cache import MemCacheStrategy
 from githubkit.exception import GraphQLFailed, RequestError as GitHubRequestError
+import yaml
 
 from github_service.settings import RuntimeSettings
 
 
 def _set_api_version(request: httpx.Request) -> None:
     request.headers["X-GitHub-Api-Version"] = "2022-11-28"
+
+
+def _workflow_applies_to_default_pr_base(
+    workflow: Mapping[str, object],
+    default_branch: str,
+) -> bool | None:
+    triggers = workflow.get("on")
+    if isinstance(triggers, str):
+        if triggers not in {"pull_request", "pull_request_target"}:
+            return False
+        pull_request: object = {}
+    elif isinstance(triggers, list):
+        if not {"pull_request", "pull_request_target"}.intersection(triggers):
+            return False
+        pull_request = {}
+    elif isinstance(triggers, Mapping):
+        if "pull_request" in triggers:
+            pull_request = triggers["pull_request"]
+        elif "pull_request_target" in triggers:
+            pull_request = triggers["pull_request_target"]
+        else:
+            return False
+        if pull_request is None:
+            pull_request = {}
+    else:
+        return None
+    if not isinstance(pull_request, Mapping):
+        return None
+    if "paths" in pull_request or "paths-ignore" in pull_request:
+        return None
+    branches = pull_request.get("branches")
+    if branches is not None:
+        if isinstance(branches, str):
+            branches = [branches]
+        if not isinstance(branches, list) or any(
+            not isinstance(pattern, str) for pattern in branches
+        ):
+            return None
+        if any(
+            any(character in pattern for character in "*?[]!") for pattern in branches
+        ):
+            return None
+        if default_branch not in branches:
+            return False
+    ignored = pull_request.get("branches-ignore", [])
+    if isinstance(ignored, str):
+        ignored = [ignored]
+    if not isinstance(ignored, list) or any(
+        not isinstance(pattern, str) for pattern in ignored
+    ):
+        return None
+    if any(any(character in pattern for character in "*?[]!") for pattern in ignored):
+        return None
+    return default_branch not in ignored
 
 
 class GitHubAppClient:
@@ -390,6 +445,137 @@ class GitHubAppClient:
             raise TypeError("GitHub returned invalid repository metadata")
         return result
 
+    def get_repository_ci_readiness(
+        self,
+        repository: str,
+        installation_id: int,
+    ) -> Mapping[str, object]:
+        owner, repo = repository.split("/", 1)
+        stage = "repository metadata"
+        permission = "Metadata: read"
+        try:
+            with self._rest_client(installation_id) as client:
+                metadata = client.rest.repos.get(owner, repo).json()
+                default_branch = (
+                    metadata.get("default_branch")
+                    if isinstance(metadata, Mapping)
+                    else None
+                )
+                if not isinstance(default_branch, str) or not default_branch:
+                    raise TypeError("GitHub repository has no default branch")
+
+                stage = "GitHub Actions workflow configuration"
+                permission = "Actions: read"
+                workflows = list(
+                    client.rest.paginate(
+                        client.rest.actions.list_repo_workflows,
+                        map_func=self._pagination_mapper("workflows"),
+                        owner=owner,
+                        repo=repo,
+                        per_page=100,
+                    )
+                )
+                active_workflows = [
+                    workflow
+                    for workflow in workflows
+                    if isinstance(workflow, Mapping)
+                    and workflow.get("state") == "active"
+                ]
+                has_applicable_workflow = False
+                for workflow in active_workflows:
+                    path = workflow.get("path")
+                    if not isinstance(path, str) or not path:
+                        raise TypeError("GitHub returned a workflow without a path")
+                    permission = "Contents: read"
+                    content_response = client.rest.repos.get_content(
+                        owner,
+                        repo,
+                        path,
+                        ref=default_branch,
+                    ).json()
+                    content = (
+                        content_response.get("content")
+                        if isinstance(content_response, Mapping)
+                        else None
+                    )
+                    if not isinstance(content, str):
+                        raise TypeError("GitHub returned workflow content without data")
+                    workflow_data = yaml.load(
+                        base64.b64decode(content).decode("utf-8"),
+                        Loader=yaml.BaseLoader,
+                    )
+                    if not isinstance(workflow_data, Mapping):
+                        raise TypeError("GitHub returned an invalid workflow file")
+                    applies = _workflow_applies_to_default_pr_base(
+                        workflow_data,
+                        default_branch,
+                    )
+                    if applies is None:
+                        raise ValueError(
+                            "workflow pull request applicability could not be verified"
+                        )
+                    has_applicable_workflow = has_applicable_workflow or applies
+
+                stage = "branch protection and repository rulesets"
+                permission = "Administration: read"
+                required_contexts = self._required_status_check_contexts(
+                    client,
+                    owner,
+                    repo,
+                    default_branch,
+                )
+
+            if not has_applicable_workflow or not required_contexts:
+                missing = []
+                if not has_applicable_workflow:
+                    missing.append(
+                        "an enabled pull-request workflow for the default branch"
+                    )
+                if not required_contexts:
+                    missing.append("required status checks on the default branch")
+                return {
+                    "status": "NOT_CONFIGURED",
+                    "error": (
+                        f"CI_READINESS_NOT_CONFIGURED: {repository}@{default_branch} "
+                        f"is missing {' and '.join(missing)}."
+                    ),
+                }
+            return {
+                "status": "READY",
+                "default_branch": default_branch,
+            }
+        except httpx.HTTPStatusError as error:
+            status_code = error.response.status_code
+            if status_code in {403, 404}:
+                detail = (
+                    f"confirm the installation can read {permission}. A 404 may "
+                    "also mean GitHub masked a permission failure."
+                )
+            elif status_code == 429 or status_code >= 500:
+                detail = "GitHub API is temporarily unavailable; the task will retry."
+            else:
+                detail = "GitHub could not verify the repository configuration."
+            return {
+                "status": "UNKNOWN",
+                "error": (
+                    f"CI_READINESS_UNKNOWN: GitHub returned HTTP {status_code} while "
+                    f"verifying {stage} for {repository}; {detail}"
+                ),
+            }
+        except Exception as error:
+            stage_hint = (
+                "GitHub API is temporarily unavailable"
+                if isinstance(error, httpx.RequestError)
+                else f"{stage} could not be verified"
+            )
+            return {
+                "status": "UNKNOWN",
+                "error": (
+                    f"CI_READINESS_UNKNOWN: {stage_hint} for {repository}; "
+                    "the task is blocked until verification succeeds."
+                ),
+            }
+
     def get_ref(
         self,
         repository: str,
@@ -721,7 +907,6 @@ class GitHubAppClient:
         pull_request_number: int,
         expected_pull_request_id: str,
         installation_id: int,
-        no_ci_resolution: Mapping[str, object] | None = None,
     ) -> Mapping[str, object]:
         owner, repo = repository.split("/", 1)
         with self._rest_client(installation_id) as client:
@@ -733,10 +918,22 @@ class GitHubAppClient:
         pull_request_id = pull_request.get("id")
         merged = pull_request.get("merged") is True
         state = pull_request.get("state")
+        merged_by = pull_request.get("merged_by")
+        merger_login = (
+            merged_by.get("login") if isinstance(merged_by, Mapping) else None
+        )
+        base = pull_request.get("base")
+        base_branch = base.get("ref") if isinstance(base, Mapping) else None
         if (
             str(pull_request_id) != expected_pull_request_id
             or not merged
             or state != "closed"
+            or not isinstance(merger_login, str)
+            or not merger_login.strip()
+            or merged_by.get("type") != "User"
+            or merger_login.casefold().endswith("[bot]")
+            or not isinstance(base_branch, str)
+            or not base_branch
         ):
             return {"verified": False}
 
@@ -745,28 +942,107 @@ class GitHubAppClient:
             pull_request_number,
             installation_id,
         )
+        with self._rest_client(installation_id) as client:
+            required_contexts = self._required_status_check_contexts(
+                client,
+                owner,
+                repo,
+                base_branch,
+            )
         checks = ci.get("ci_checks")
-        resolved_without_ci = (
-            no_ci_resolution is not None
-            and no_ci_resolution.get("decision") == "proceed_without_ci"
-            and no_ci_resolution.get("pull_request_id") == expected_pull_request_id
+        successful_contexts = (
+            {
+                check.get("name")
+                for check in checks
+                if isinstance(check, Mapping)
+                and isinstance(check.get("name"), str)
+                and check.get("name")
+                and check.get("status") == "success"
+            }
+            if isinstance(checks, list)
+            else set()
         )
         verified = (
             str(ci.get("pull_request_id")) == expected_pull_request_id
             and ci.get("ci_complete") is True
             and isinstance(checks, list)
-            and (
-                (
-                    bool(checks)
-                    and all(
-                        isinstance(check, Mapping) and check.get("status") == "success"
-                        for check in checks
-                    )
-                )
-                or (resolved_without_ci and not checks)
+            and bool(checks)
+            and all(
+                isinstance(check, Mapping) and check.get("status") == "success"
+                for check in checks
             )
+            and bool(required_contexts)
+            and set(required_contexts).issubset(successful_contexts)
         )
         return {"verified": verified}
+
+    def _required_status_check_contexts(
+        self,
+        client: GitHub,
+        owner: str,
+        repo: str,
+        branch: str,
+    ) -> list[str]:
+        branch_rules = client.rest.repos.get_branch_rules(owner, repo, branch).json()
+        if not isinstance(branch_rules, list) or any(
+            not isinstance(rule, Mapping) for rule in branch_rules
+        ):
+            raise TypeError("GitHub returned invalid branch rules")
+        contexts = []
+        for rule in branch_rules:
+            if rule.get("type") != "required_status_checks":
+                continue
+            parameters = rule.get("parameters")
+            checks = (
+                parameters.get("required_status_checks")
+                if isinstance(parameters, Mapping)
+                else None
+            )
+            if not isinstance(checks, list):
+                raise TypeError("GitHub returned incomplete required status checks")
+            for check in checks:
+                context = check.get("context") if isinstance(check, Mapping) else None
+                if not isinstance(context, str) or not context.strip():
+                    raise TypeError("GitHub returned an invalid required check context")
+                contexts.append(context)
+
+        try:
+            protection = client.rest.repos.get_branch_protection(
+                owner,
+                repo,
+                branch,
+            ).json()
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+            protection = None
+        if protection is not None:
+            if not isinstance(protection, Mapping):
+                raise TypeError("GitHub returned invalid branch protection")
+            status_checks = protection.get("required_status_checks")
+            if status_checks is not None:
+                if not isinstance(status_checks, Mapping):
+                    raise TypeError("GitHub returned invalid branch protection checks")
+                for key in ("contexts", "checks"):
+                    configured_checks = status_checks.get(key)
+                    if not isinstance(configured_checks, list):
+                        raise TypeError(
+                            "GitHub returned incomplete branch protection checks"
+                        )
+                    for check in configured_checks:
+                        context = (
+                            check
+                            if key == "contexts"
+                            else check.get("context")
+                            if isinstance(check, Mapping)
+                            else None
+                        )
+                        if not isinstance(context, str) or not context.strip():
+                            raise TypeError(
+                                "GitHub returned an invalid protected check context"
+                            )
+                        contexts.append(context)
+        return list(dict.fromkeys(contexts))
 
     def mark_task_done(
         self,

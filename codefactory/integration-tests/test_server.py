@@ -14,9 +14,9 @@ from github_service.events import (
 from github_service.execution import GitHubTaskExecutionReporter
 from github_service.publishing import FileChangeProposal, GitHubTaskPublisher
 from github_service.settings import RuntimeSettings
+from langgraph_service.worker import LangGraphEventWorker
 from langgraph_service.workflow.operations import WorkflowOperations
 from langgraph_service.workflow.service import LangGraphTaskService
-from langgraph_service.worker import LangGraphEventWorker
 
 
 class FakeGitHubEventAPI:
@@ -69,6 +69,11 @@ class FakeGitHubEventAPI:
         assert repository == "example/project"
         assert installation_id == 654
         return {"full_name": repository, "default_branch": "main"}
+
+    def get_repository_ci_readiness(self, repository, installation_id):
+        assert repository == "example/project"
+        assert installation_id == 654
+        return {"status": "READY", "default_branch": "main"}
 
     def get_ref(self, repository, branch, installation_id):
         sha = self.refs.get(branch)
@@ -138,7 +143,6 @@ class FakeGitHubEventAPI:
         number,
         expected_id,
         installation_id,
-        no_ci_resolution=None,
     ):
         ci = self.get_pull_request_ci(repository, number, installation_id)
         return {

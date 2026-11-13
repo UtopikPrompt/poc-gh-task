@@ -26,14 +26,14 @@ const workflowFlowNodes = [
     ['human_merge_boundary', 'Human merge', 'Wait for a verified human merge.'],
     ['record_merge', 'Record merge', 'Request completion after merge.'],
     ['record_completion', 'Confirm completion', 'Mark the task done after confirmation.'],
-    ['record_no_ci_resolution', 'Resolve no CI', 'Record an owner decision to proceed without checks.'],
+    ['record_no_ci_resolution', 'Acknowledge no CI', 'Record an audited owner acknowledgement; successful CI is still required for completion.'],
 ];
 
 const workflowFlowLanes = [
     ['Ready event', 'Dispatch routes ready work through pull request creation and CI.', ['dispatch', 'validate_task', 'context', 'plan', 'risk', 'change', 'publish_pr', 'await_ci']],
     ['CI failure', 'Failed checks can be repaired and published for another CI run.', ['record_ci', 'repair', 'publish_pr']],
     ['CI success', 'Successful checks stop at the human-merge boundary.', ['record_ci', 'human_merge_boundary']],
-    ['No CI checks', 'An empty completed check snapshot needs an owner decision.', ['record_no_ci_resolution', 'human_merge_boundary']],
+    ['No CI checks', 'An audited acknowledgement can be recorded, but completion remains blocked until successful CI.', ['record_no_ci_resolution', 'human_merge_boundary']],
     ['Merge event', 'A verified merge is recorded as a separate event.', ['dispatch', 'record_merge']],
     ['Completion event', 'Completion is recorded after confirmation.', ['dispatch', 'record_completion']],
     ['Invalid event', 'Invalid events end at dispatch.', ['dispatch']],
@@ -66,7 +66,7 @@ const workflowStatusLabels = {
     task_not_ready: 'Stopped: task is not ready',
     invalid_repository_count: 'Stopped: invalid repository selection',
     awaiting_ci: 'No CI result received yet',
-    no_ci_checks: 'No CI checks found: operator decision required',
+    no_ci_checks: 'No CI checks found: owner acknowledgement required',
     repair_needed: 'CI failed: repair needed',
     repair_unresolved: 'Needs reviewer feedback',
     ci_succeeded: 'CI passed',
@@ -89,7 +89,7 @@ const waitingForLabels = {
     publish_pr: 'pull request publication',
     pull_request_id: 'pull request confirmation',
     github_ci: 'a GitHub CI result',
-    operator_decision: 'an owner decision about proceeding without CI',
+    operator_decision: 'an audited acknowledgement that CI checks are missing',
     repair_changes: 'CI repair',
     human_feedback: 'human feedback',
     human_merge: 'a human merge',
@@ -145,8 +145,12 @@ async function refresh() {
             cell(row, workflow.issue_number == null ? null : `#${workflow.issue_number}`);
             cell(row, workflow.pull_request_number == null ? null : `#${workflow.pull_request_number}`);
             cell(row, readableState(workflow.latest_event, latestEventLabels));
-            const queueStatus = cell(row, workflow.has_failure ? `${workflow.status} (failure recorded)` : workflow.status);
+            const queueLabel = workflow.ci_readiness_status
+                ? `${workflow.ci_readiness_status}: ${workflow.ci_readiness_error || 'CI verification is blocked.'}`
+                : workflow.has_failure ? `${workflow.status} (failure recorded)` : workflow.status;
+            const queueStatus = cell(row, queueLabel);
             queueStatus.className = `status${workflow.status === 'failed' ? ' failed' : ''}`;
+            if (workflow.ci_readiness_status) queueStatus.classList.add('readiness-diagnostic');
             cell(row, workflow.latest_event_at);
             const action = row.insertCell();
             if (canRetryWorkflows && workflow.status === 'failed') {
@@ -195,7 +199,7 @@ async function retryWorkflow(taskId, button) {
 }
 
 async function resolveNoCI(threadId, button) {
-    if (!window.confirm(`Proceed with task ${threadId} without CI checks? This records your GitHub owner identity.`)) return;
+    if (!window.confirm(`Record an audited acknowledgement that task ${threadId} has no CI checks? This does not bypass CI or allow task completion; successful CI is still required. Your GitHub owner identity will be recorded.`)) return;
     button.disabled = true;
     button.textContent = 'Recording decision...';
     try {
@@ -206,9 +210,9 @@ async function resolveNoCI(threadId, button) {
         if (!response.ok) throw new Error('unavailable');
         await refreshDashboard();
     } catch {
-        executionMessage.textContent = 'No-CI decision was not recorded; refresh and try again.';
+        executionMessage.textContent = 'No-CI acknowledgement was not recorded; refresh and try again.';
         button.disabled = false;
-        button.textContent = 'Proceed without CI';
+        button.textContent = 'Acknowledge no CI';
     }
 }
 
@@ -266,7 +270,7 @@ function renderExecutionFlow(detail) {
     const auditNote = audit ? document.createElement('p') : null;
     if (auditNote) {
         auditNote.className = 'flow-summary';
-        auditNote.textContent = `Operator decision: ${audit.decision} by ${audit.actor} at ${audit.decided_at} for pull request ${audit.pull_request_id}.`;
+        auditNote.textContent = `Audited no-CI acknowledgement (recorded decision: ${audit.decision}) by ${audit.actor} at ${audit.decided_at} for pull request ${audit.pull_request_id}. Successful CI is still required for completion.`;
     }
     const graph = document.createElement('div');
     graph.className = 'workflow-flow';
@@ -297,7 +301,7 @@ function renderExecutionFlow(detail) {
                 status = latest.workflow_status === 'awaiting_ci'
                     ? 'No CI result received yet'
                     : latest.workflow_status === 'no_ci_checks'
-                        ? 'No checks found; owner decision required'
+                        ? 'No checks found; owner acknowledgement required'
                         : `Waiting for ${readableState(latest.waiting_for, waitingForLabels)}`;
                 statusClass = 'waiting';
             } else if (completedNodes.has(nodeId)) {
@@ -362,7 +366,7 @@ async function refreshExecutions() {
             if (canResolveNoCI && execution.workflow_status === 'no_ci_checks') {
                 const resolve = document.createElement('button');
                 resolve.type = 'button';
-                resolve.textContent = 'Proceed without CI';
+                resolve.textContent = 'Acknowledge no CI';
                 resolve.addEventListener('click', () => resolveNoCI(execution.thread_id, resolve));
                 action.append(resolve);
             }

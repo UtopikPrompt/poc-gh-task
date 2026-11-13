@@ -375,6 +375,8 @@ class WorkflowSummary(BaseModel):
     waiting_for: str | None = Field(default=None, max_length=160)
     attempts: int
     has_failure: bool
+    ci_readiness_status: Literal["READY", "NOT_CONFIGURED", "UNKNOWN"] | None
+    ci_readiness_error: str | None = Field(default=None, max_length=2000)
     pull_request_merged: bool | None
     ci_status: Literal["unknown", "success", "pending", "failure", "unavailable"]
     ci_complete: bool | None

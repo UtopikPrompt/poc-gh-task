@@ -11,6 +11,12 @@ class ExecutionStore(Protocol):
 
 
 class ExecutionGitHubAPI(Protocol):
+    def get_repository_ci_readiness(
+        self,
+        repository: str,
+        installation_id: int,
+    ) -> Mapping[str, object]: ...
+
     def mark_task_in_progress(
         self,
         state: Mapping[str, object],
@@ -40,8 +46,32 @@ class GitHubTaskExecutionReporter:
             or not context.get("target_repository")
         ):
             return {"started": False, "reason": "task_mapping_invalid"}
+        readiness = self._github.get_repository_ci_readiness(
+            context["target_repository"],
+            installation_id,
+        )
+        readiness_status = readiness.get("status")
+        if readiness_status != "READY":
+            error = readiness.get("error")
+            if readiness_status not in {"NOT_CONFIGURED", "UNKNOWN"}:
+                readiness_status = "UNKNOWN"
+            prefix = f"CI_READINESS_{readiness_status}: "
+            if not isinstance(error, str) or not error.startswith(prefix):
+                error = (
+                    f"{prefix} GitHub returned an invalid readiness result; "
+                    "the task is blocked until verification succeeds."
+                )
+            return {
+                "started": False,
+                "readiness_status": readiness_status,
+                "reason": error,
+            }
         project_update = self._github.mark_task_in_progress(
             context,
             installation_id,
         )
-        return {"started": True, "project_update": dict(project_update)}
+        return {
+            "started": True,
+            "readiness_status": "READY",
+            "project_update": dict(project_update),
+        }

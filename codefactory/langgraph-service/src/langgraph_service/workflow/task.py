@@ -350,24 +350,7 @@ class Task:
             and self.merged is True
         )
         successful_ci = self.ci_status == "success" and self.ci_decision() == "success"
-        resolution = self.no_ci_resolution
-        resolved_without_ci = (
-            self.ci_status == "unavailable"
-            and self.ci_decision() == "no_checks"
-            and isinstance(resolution, Mapping)
-            and resolution.get("decision") == "proceed_without_ci"
-            and set(resolution)
-            == {"actor", "decided_at", "decision", "pull_request_id"}
-            and resolution.get("pull_request_id") == self.pull_request_id
-            and isinstance(resolution.get("actor"), str)
-            and re.fullmatch(
-                r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?",
-                resolution["actor"],
-            )
-            and isinstance(resolution.get("decided_at"), str)
-            and _is_aware_datetime(resolution["decided_at"])
-        )
-        return shared_requirements and (successful_ci or resolved_without_ci)
+        return shared_requirements and successful_ci
 
 
 def _is_aware_datetime(value: str) -> bool:

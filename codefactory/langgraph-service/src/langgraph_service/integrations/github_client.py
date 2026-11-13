@@ -223,7 +223,16 @@ class GitHubServiceClient:
             "/internal/github/start-task",
             json={"task_id": task_id},
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            try:
+                detail = response.json().get("detail")
+            except (ValueError, AttributeError):
+                detail = None
+            if isinstance(detail, str):
+                raise RuntimeError(detail) from error
+            raise
         result = response.json()
         if not isinstance(result, Mapping):
             raise TypeError("GitHub service returned an invalid task start response")

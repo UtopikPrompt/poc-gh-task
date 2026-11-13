@@ -62,7 +62,23 @@ def test_workflow_inspection_contract_is_authenticated_and_read_only():
 
     start_task = github_contract["paths"]["/internal/github/start-task"]["post"]
     assert start_task["security"] == [{"bearerAuth": []}]
-    assert "409" in start_task["responses"]
+    conflict = start_task["responses"]["409"]
+    assert conflict["$ref"] == "#/components/responses/TaskStartConflict"
+    conflict_contract = github_contract["components"]["responses"]["TaskStartConflict"]
+    assert "CI_READINESS_NOT_CONFIGURED" in conflict_contract["description"]
+    assert "CI_READINESS_UNKNOWN" in conflict_contract["description"]
+    assert (
+        "detail"
+        in conflict_contract["content"]["application/json"]["schema"]["properties"]
+    )
+    conflict_schema = conflict_contract["content"]["application/json"]["schema"]
+    conflict_validator = Draft202012Validator(conflict_schema)
+    conflict_validator.validate(
+        {"detail": "CI_READINESS_NOT_CONFIGURED: required checks are missing."}
+    )
+    conflict_validator.validate(
+        {"detail": "CI_READINESS_UNKNOWN: Administration: read is unavailable."}
+    )
     retry_task = github_contract["paths"][
         "/internal/management/workflows/{task_id}/retry"
     ]["post"]
@@ -84,6 +100,8 @@ def test_workflow_inspection_contract_is_authenticated_and_read_only():
             "status": "queued",
             "attempts": 0,
             "has_failure": False,
+            "ci_readiness_status": None,
+            "ci_readiness_error": None,
             "pull_request_merged": True,
             "ci_status": "success",
             "ci_complete": True,
@@ -103,6 +121,8 @@ def test_workflow_inspection_contract_is_authenticated_and_read_only():
             "status": "processed",
             "attempts": 0,
             "has_failure": False,
+            "ci_readiness_status": None,
+            "ci_readiness_error": None,
             "pull_request_merged": None,
             "ci_status": "unavailable",
             "ci_complete": True,

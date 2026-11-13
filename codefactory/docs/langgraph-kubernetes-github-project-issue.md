@@ -213,6 +213,26 @@ flowchart TD
 
 The output is a normalized task definition with an initial risk assessment and execution constraints. The exact risk scoring or classification method is unspecified.
 
+#### Manual readiness checklist pilot: single-repository bug fixes
+
+For this pilot, the task author applies the checklist before marking a single-repository bug-fix task `Ready`:
+
+- State the observed behavior and the expected behavior.
+- Record reproduction steps or available context, including the relevant environment and versions.
+- Write measurable acceptance criteria and map each criterion to a verification method.
+- State what is in scope and out of scope.
+- Record assumptions and open questions. Pause for human clarification when ambiguity could change the expected behavior or scope.
+
+Keep a criterion-to-evidence record with the task and PR:
+
+| Criterion | Planned verification method | Reported result and evidence | Exact PR head |
+| --- | --- | --- | --- |
+| Each acceptance criterion | Check or observation planned to verify it | Result actually reported, with a link or source; leave pending until available | Commit SHA the result applies to |
+
+Planned checks are not results. Missing checks and criteria without reported verification are unverified, not passes. Results must identify the exact PR head they apply to; a result for another head does not establish verification of the current one. This manual pilot is not current runtime enforcement and does not add an automated judge. The existing human move to `Ready` remains the intake trigger, and the existing GitHub-native CI and human-only merge authorization policy is unchanged.
+
+During the pilot, record human-requested corrections and classify each as missed criterion, scope/assumption, regression/validation, or other. Review whether the checklist reduced avoidable corrections for this task type; this evaluation does not change the workflow or its authorization gates.
+
 ### 4.2 Context and repo assembly
 
 - Identify the task's single target repository and relevant code paths within it.

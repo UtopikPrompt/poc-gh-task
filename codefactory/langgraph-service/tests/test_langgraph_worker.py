@@ -147,6 +147,24 @@ def test_start_task_uses_authenticated_github_service_endpoint():
     assert requests[0].read() == b'{"task_id":"task-1"}'
 
 
+def test_start_task_preserves_ci_readiness_blocker_from_github_service():
+    reason = "CI_READINESS_UNKNOWN: confirm Administration: read access."
+
+    def handler(_request):
+        return httpx.Response(409, json={"detail": reason})
+
+    client = GitHubServiceClient(
+        service_url="http://github-service",
+        token="test-token",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="CI_READINESS_UNKNOWN"):
+            client.start_task("task-1")
+    finally:
+        client.close()
+
+
 def test_complete_task_forwards_no_ci_audit_to_github_service():
     requests = []
 
@@ -272,6 +290,27 @@ def test_worker_retries_when_github_does_not_confirm_task_start():
     assert queue.calls == [
         "claim",
         ("retry", "event-1", "claim-1", "GitHub has not confirmed task activation"),
+    ]
+
+
+def test_unknown_ci_readiness_is_persisted_and_blocks_lifecycle_invocation():
+    queue = FakeQueue()
+    reason = "CI_READINESS_UNKNOWN: confirm Administration: read access."
+
+    def blocked_start(_task_id):
+        raise RuntimeError(reason)
+
+    queue.start_task = blocked_start
+    lifecycle = FakeLifecycle()
+    worker = LangGraphEventWorker(queue=queue, lifecycle=lifecycle)
+
+    with pytest.raises(RuntimeError, match="CI_READINESS_UNKNOWN"):
+        worker.process_one()
+
+    assert lifecycle.events == []
+    assert queue.calls == [
+        "claim",
+        ("retry", "event-1", "claim-1", reason),
     ]
 
 

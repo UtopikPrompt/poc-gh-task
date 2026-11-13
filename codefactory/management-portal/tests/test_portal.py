@@ -60,6 +60,8 @@ def _workflow_summary(**overrides):
         "status": "processed",
         "attempts": 0,
         "has_failure": False,
+        "ci_readiness_status": None,
+        "ci_readiness_error": None,
         "pull_request_merged": None,
         "ci_status": "unknown",
         "ci_complete": None,
@@ -220,6 +222,31 @@ def test_workflow_dashboard_api_exposes_safe_summary_only(tmp_path):
     assert OAUTH_ACCESS_TOKEN not in response.text
 
 
+def test_workflow_dashboard_preserves_ci_readiness_diagnostic(tmp_path):
+    app = _create_app(tmp_path)
+    summary = _workflow_summary(
+        status="failed",
+        attempts=8,
+        has_failure=True,
+        ci_readiness_status="UNKNOWN",
+        ci_readiness_error="Confirm the GitHub App has Administration: read.",
+    )
+
+    app.state.github_http_transport = httpx.MockTransport(
+        lambda _request: httpx.Response(200, json={"workflows": [summary]})
+    )
+
+    with TestClient(app, base_url="https://testserver") as client:
+        _, callback_response = _login(client)
+        assert callback_response.status_code == 303
+        response = client.get("/api/workflows")
+
+    assert response.status_code == 200
+    workflow = response.json()["workflows"][0]
+    assert workflow["ci_readiness_status"] == "UNKNOWN"
+    assert workflow["ci_readiness_error"] == summary["ci_readiness_error"]
+
+
 def test_workflow_dashboard_reports_observed_ci_and_merge_status(tmp_path):
     app = _create_app(tmp_path)
     summary = _workflow_summary(
@@ -324,7 +351,8 @@ def test_workflow_dashboard_projects_lifecycle_separately_from_queue_status(tmp_
     assert "<th>Queue status</th>" in dashboard.text
     assert "repair_unresolved: 'Needs reviewer feedback'" in script.text
     assert "human_feedback: 'human feedback'" in script.text
-    assert "const queueStatus = cell(row," in script.text
+    assert "const queueStatus = cell(row, queueLabel);" in script.text
+    assert "workflow.ci_readiness_status" in script.text
     assert "workflow.workflow_status === 'repair_unresolved'" in script.text
     assert (
         "if (workflow.workflow_status === 'repair_unresolved') appendReviewLink(lifecycleStatus, workflow);"
@@ -814,10 +842,12 @@ def test_workflow_dashboard_page_is_served_by_management_portal(tmp_path):
     assert "flow-lane-nodes" in stylesheet.text
     assert "workflow.status === 'failed'" in script.text
     assert "/api/workflows/" in script.text
-    assert "No CI checks found: operator decision required" in script.text
-    assert "Proceed without CI" in script.text
+    assert "No CI checks found: owner acknowledgement required" in script.text
+    assert "Acknowledge no CI" in script.text
+    assert "does not bypass CI or allow task completion" in script.text
+    assert "Successful CI is still required for completion." in script.text
     assert "resolve-no-ci" in script.text
-    assert "Operator decision:" in script.text
+    assert "Audited no-CI acknowledgement (recorded decision:" in script.text
     assert "#f3f6f5" in stylesheet.text
 
 

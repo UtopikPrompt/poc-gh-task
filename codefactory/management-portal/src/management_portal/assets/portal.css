@@ -709,6 +709,12 @@ td {
     vertical-align: top;
 }
 
+.readiness-diagnostic {
+    max-width: 360px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
 code {
     overflow-wrap: anywhere;
 }
