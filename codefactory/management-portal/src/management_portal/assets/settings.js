@@ -3,6 +3,7 @@ const configAudit = document.getElementById('config-audit');
 const timeoutInput = document.getElementById('completion-timeout');
 const saveConfig = document.getElementById('save-config');
 const inferenceMessage = document.getElementById('inference-message');
+const inferenceResourceAvailability = document.getElementById('inference-resource-availability');
 const inferenceMetricsBody = document.getElementById('inference-metrics-body');
 const inferenceMetricsMessage = document.getElementById('inference-metrics-message');
 const modelDownloadForm = document.getElementById('model-download-form');
@@ -12,14 +13,21 @@ const modelCatalogStatus = document.getElementById('model-catalog-status');
 const availableModels = document.getElementById('available-models');
 const downloadStatus = document.getElementById('download-status');
 const toastRegion = document.getElementById('toast-region');
-const inferenceInstanceList = document.getElementById('inference-instance-list');
 const inferenceInstanceTemplate = document.getElementById('inference-instance-template');
 const inferenceInstanceCreateForm = document.getElementById('inference-instance-create-form');
 const newInferenceInstanceId = document.getElementById('new-inference-instance-id');
+const newInferenceGpuOptions = document.getElementById('new-inference-gpu-options');
+const newInferenceGpuToggle = document.getElementById('new-inference-gpu-toggle');
+const newInferenceGpuPanel = document.getElementById('new-inference-gpu-panel');
+const newInferenceGpuSelection = document.getElementById('new-inference-gpu-selection');
+const newInferenceCpuEnabled = document.getElementById('new-inference-cpu-enabled');
 const newInferenceModel = document.getElementById('new-inference-model');
 const newInferenceContextSize = document.getElementById('new-inference-context-size');
 const newInferenceThreads = document.getElementById('new-inference-threads');
+const newInferenceMemoryRequest = document.getElementById('new-inference-memory-request');
+const newInferenceMemoryField = document.getElementById('new-inference-memory-field');
 const createInferenceInstanceButton = document.getElementById('create-inference-instance');
+const newInferenceCreateStatus = document.getElementById('new-inference-create-status');
 const rosterMessage = document.getElementById('roster-message');
 const rosterAudit = document.getElementById('roster-audit');
 const rosterSummary = document.getElementById('roster-summary');
@@ -40,15 +48,21 @@ let canEditRoster = false;
 let canEditConfig = false;
 let savedTimeout = null;
 let canEditInference = false;
+let inferenceAccessLoaded = false;
+let inferenceInstanceIdManuallyEdited = false;
 let availableModelFilenames = [];
 let modelInventoryLoaded = false;
+let gpuCapabilitiesLoaded = false;
+let memoryRequestMaxGiB = null;
 let toastTimeout = null;
+let inferenceMetrics = [];
+const inferenceInstanceForms = new Map();
 let modelDownloadFilenameManuallyEdited = false;
 const savedInferenceModels = {};
-let createInferenceProfile = 'cpu';
 let sharedDownload = { requestId: null, status: '', publicError: null };
 let rosterDraft = null;
 let rosterDirty = false;
+let availableRosterInstances = [];
 
 function setStatus(element, message, state = 'info') {
     element.textContent = message;
@@ -152,42 +166,209 @@ function updateInferenceSaveState(form) {
                                     : '';
 }
 
+function updateInferenceContextState(form) {
+    const input = form.elements.context_size;
+    const button = form.querySelector('.apply-context-size');
+    const status = form.querySelector('.context-size-status');
+    const savedValue = Number(form.dataset.contextSize);
+    const maximum = 2147483647;
+    const value = Number(input.value);
+    const unchanged = value === savedValue;
+    const workloadStatus = form.dataset.workloadStatus || 'provisioning';
+    const rolloutActive = ['pending', 'rolling_out'].includes(form.dataset.rolloutStatus);
+    const busy = form.dataset.contextSaving === 'true' || workloadStatus !== 'ready' || rolloutActive;
+    const valid = Number.isInteger(value) && value >= 512 && value <= maximum;
+    input.max = String(maximum);
+    input.disabled = !canEditInference || busy;
+    button.disabled = !canEditInference || busy || !valid || unchanged;
+    if (form.dataset.contextSaving === 'true') {
+        status.textContent = 'Saving context size; workload restart is being requested.';
+        status.dataset.state = 'loading';
+    } else if (form.dataset.contextRequestError) {
+        status.textContent = `${form.dataset.contextRequestError} The draft has been kept.`;
+        status.dataset.state = 'error';
+    } else if (form.dataset.contextApplyPending && workloadStatus === 'ready') {
+        status.textContent = 'Context size applied; workload restart completed.';
+        status.dataset.state = 'success';
+        form.dataset.contextApplyPending = '';
+    } else if (workloadStatus === 'failed') {
+        status.textContent = 'Context changes are unavailable while the workload has failed. Review workload status before applying another value.';
+        status.dataset.state = 'error';
+        form.dataset.contextApplyPending = '';
+    } else if (workloadStatus === 'provisioning') {
+        status.textContent = 'Applying context size; workload restart is in progress.';
+        status.dataset.state = 'loading';
+    } else if (rolloutActive) {
+        status.textContent = 'Context editing is unavailable while a model rollout is active.';
+        status.dataset.state = 'loading';
+    } else if (!canEditInference) {
+        status.textContent = 'Organization owner access is required to edit context size.';
+        status.dataset.state = 'info';
+    } else if (!valid) {
+        status.textContent = `Draft context size must be an integer from 512 to ${maximum.toLocaleString()} tokens.`;
+        status.dataset.state = 'info';
+    } else if (!unchanged) {
+        status.textContent = 'Draft differs from the saved value. Applying it saves the value and restarts this workload.';
+        status.dataset.state = 'info';
+    } else {
+        status.textContent = 'Context size unchanged.';
+        status.dataset.state = 'ready';
+    }
+}
+
 function updateInferenceDeleteState(form) {
     const active = ['pending', 'rolling_out'].includes(form.dataset.rolloutStatus);
     const workloadStatus = form.dataset.workloadStatus || 'provisioning';
+    const deleting = workloadStatus === 'deleting';
     const button = form.querySelector('.delete-inference-instance');
-    button.disabled = !canEditInference || active || workloadStatus !== 'ready';
+    button.disabled = !canEditInference || active || deleting;
     button.title = active
         ? 'Wait for the active model rollout to finish.'
-        : workloadStatus !== 'ready'
-            ? `Wait for workload status: ${workloadStatus}.`
-            : 'Delete workload';
+        : deleting
+            ? 'Workload deletion is already in progress.'
+            : !canEditInference
+                ? 'Organization owner access is required to delete workloads.'
+                : 'Delete workload';
 }
 
 function updateInferenceCreateState() {
     const instanceId = newInferenceInstanceId.value;
-    const validId = /^(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?$/.test(instanceId);
+    const validId = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(instanceId);
     const availableModel = availableModelFilenames.includes(newInferenceModel.value);
-    const profile = instanceId.startsWith('gpu') ? 'gpu' : 'cpu';
+    const gpuCount = newInferenceGpuOptions.querySelectorAll('input:checked').length;
+    const cpuEnabled = newInferenceCpuEnabled.checked;
     const contextSize = Number(newInferenceContextSize.value);
     const threads = Number(newInferenceThreads.value);
-    const validRuntimeOptions = Number.isInteger(contextSize) && contextSize >= 512
-        && contextSize <= (profile === 'cpu' ? 4096 : 16384)
-        && Number.isInteger(threads) && threads >= 1
-        && threads <= (profile === 'cpu' ? 4 : 8);
-    createInferenceInstanceButton.disabled = !canEditInference || !modelInventoryLoaded
-        || !validId || Object.hasOwn(savedInferenceModels, instanceId) || !availableModel
-        || !validRuntimeOptions;
+    const memoryRequestGiB = Number(newInferenceMemoryRequest.value);
+    const validComputeOptions = gpuCount > 0 || cpuEnabled;
+    const maximumContextSize = 2147483647;
+    let reason = '';
+    if (!inferenceAccessLoaded) {
+        reason = 'Inference permissions are loading or unavailable; reload the page to retry.';
+    } else if (!canEditInference) {
+        reason = 'Verified organization-owner access is required to create workloads.';
+    } else if (!modelInventoryLoaded) {
+        reason = 'Shared model availability is unavailable; reload the model catalog before creating a workload.';
+    } else if (!gpuCapabilitiesLoaded && gpuCount > 0) {
+        reason = 'GPU capacity is loading or unavailable; retry before creating a workload.';
+    } else if (!validId) {
+        reason = 'Enter a lowercase instance ID using letters, numbers, and internal hyphens (up to 63 characters).';
+    } else if (Object.hasOwn(savedInferenceModels, instanceId)) {
+        reason = 'That instance ID already exists; choose a different ID.';
+    } else if (!availableModel) {
+        reason = 'Select a model available in shared storage.';
+    } else if (gpuCapabilitiesLoaded && gpuCount === 0 && !cpuEnabled) {
+        reason = 'No GPU capacity is available; enable CPU resources.';
+    } else if (!validComputeOptions) {
+        reason = 'Select at least one GPU or enable CPU resources.';
+    } else if (!Number.isInteger(contextSize) || contextSize < 512 || contextSize > maximumContextSize) {
+        reason = `Context size must be an integer from 512 to ${maximumContextSize.toLocaleString()} tokens for the selected resources.`;
+    } else if (cpuEnabled && (!Number.isInteger(threads) || threads < 1
+        || (gpuCount > 0 && threads > 8))) {
+        reason = gpuCount > 0
+            ? 'CPU threads must be an integer from 1 to 8 for combined GPU/CPU workloads.'
+            : 'CPU threads must be a positive integer.';
+    } else if (cpuEnabled && (!Number.isInteger(memoryRequestGiB) || memoryRequestGiB < 1
+        || memoryRequestGiB > 128)) {
+        reason = 'RAM request must be an integer from 1 to 128 GiB.';
+    }
+    createInferenceInstanceButton.disabled = Boolean(reason);
+    newInferenceCreateStatus.textContent = reason || 'Ready to create.';
+    newInferenceCreateStatus.dataset.state = reason ? 'info' : 'ready';
 }
 
-function updateInferenceCreateProfile() {
-    const profile = newInferenceInstanceId.value.startsWith('gpu') ? 'gpu' : 'cpu';
-    if (profile !== createInferenceProfile) {
-        newInferenceContextSize.value = profile === 'gpu' ? '16384' : '1024';
-        newInferenceThreads.value = profile === 'gpu' ? '8' : '2';
-        createInferenceProfile = profile;
+function suggestInferenceInstanceId() {
+    if (inferenceInstanceIdManuallyEdited) return;
+
+    const gpuCount = newInferenceGpuOptions.querySelectorAll('input:checked').length;
+    const cpuEnabled = newInferenceCpuEnabled.checked;
+    if ((!gpuCount && !cpuEnabled) || !newInferenceModel.value) {
+        newInferenceInstanceId.value = '';
+        updateInferenceCreateState();
+        return;
     }
+
+    const resourceParts = gpuCount ? [`gpu-${gpuCount}`] : [];
+    if (cpuEnabled) {
+        const threads = Number(newInferenceThreads.value);
+        resourceParts.push(Number.isInteger(threads) && threads > 0 ? `cpu-${threads}t` : 'cpu-threads');
+    }
+    const contextSize = /^\d+$/.test(newInferenceContextSize.value)
+        ? newInferenceContextSize.value
+        : 'custom';
+    const modelSlug = newInferenceModel.value.replace(/\.gguf$/i, '').toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'model';
+    const baseId = [...resourceParts, `ctx-${contextSize}`, modelSlug]
+        .join('-').slice(0, 63).replace(/-+$/g, '');
+    const candidateForSuffix = (suffix = '') => {
+        const suffixPart = suffix ? `-${suffix}` : '';
+        const availableLength = 63 - suffixPart.length;
+        const truncatedBase = baseId.slice(0, availableLength).replace(/-+$/g, '');
+        return `${truncatedBase}${suffixPart}`;
+    };
+
+    let candidate = candidateForSuffix();
+    for (let suffix = 2; Object.hasOwn(savedInferenceModels, candidate); suffix += 1) {
+        candidate = candidateForSuffix(String(suffix));
+    }
+    newInferenceInstanceId.value = candidate;
     updateInferenceCreateState();
+}
+
+function updateInferenceComputeControls() {
+    const gpuCount = newInferenceGpuOptions.querySelectorAll('input:checked').length;
+    const gpuInputs = newInferenceGpuOptions.querySelectorAll('input');
+    const cpuEnabled = newInferenceCpuEnabled.checked;
+    gpuInputs.forEach((input) => {
+        input.disabled = !canEditInference;
+    });
+    newInferenceCpuEnabled.disabled = !canEditInference;
+    newInferenceGpuToggle.disabled = !canEditInference;
+    newInferenceContextSize.max = '2147483647';
+    if (gpuCount > 0) newInferenceThreads.max = '8';
+    else newInferenceThreads.removeAttribute('max');
+    newInferenceThreads.disabled = !canEditInference || !cpuEnabled;
+    newInferenceMemoryRequest.max = '128';
+    newInferenceMemoryField.hidden = !cpuEnabled;
+    newInferenceMemoryRequest.required = cpuEnabled;
+    newInferenceMemoryRequest.disabled = !canEditInference || !cpuEnabled;
+    newInferenceGpuToggle.textContent = gpuInputs.length
+        ? `GPU resources: ${gpuCount} selected${cpuEnabled ? ', CPU selected' : ''}`
+        : `CPU resources${cpuEnabled ? ': selected' : ''}`;
+    suggestInferenceInstanceId();
+}
+
+function setGpuSelectionOpen(open, restoreFocus = false) {
+    newInferenceGpuPanel.hidden = !open;
+    newInferenceGpuToggle.setAttribute('aria-expanded', String(open));
+    if (open) {
+        newInferenceGpuPanel.querySelector('input:not(:disabled)')?.focus();
+    } else if (restoreFocus) {
+        newInferenceGpuToggle.focus();
+    }
+}
+
+function handleGpuSelectionKeydown(event) {
+    if (event.key === 'Escape' && !newInferenceGpuPanel.hidden) {
+        event.preventDefault();
+        setGpuSelectionOpen(false, true);
+    }
+}
+
+function renderGpuOptions(count) {
+    newInferenceGpuOptions.replaceChildren();
+    for (let index = 0; index < count; index += 1) {
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.name = 'gpu_resources';
+        checkbox.value = String(index + 1);
+        checkbox.checked = index === 0;
+        checkbox.addEventListener('change', updateInferenceComputeControls);
+        label.append(checkbox, ` GPU allocation unit ${index + 1}`);
+        newInferenceGpuOptions.append(label);
+    }
+    updateInferenceComputeControls();
 }
 
 function updateModelDownloadButton() {
@@ -238,37 +419,43 @@ function showDownloadStatus(status, error = null) {
 }
 
 function showRolloutStatus(form, status, error = null) {
-    const element = form.querySelector('.rollout-status');
     form.dataset.rolloutStatus = status || 'not_requested';
-    element.dataset.state = status === 'failed' ? 'error'
-        : status === 'ready' ? 'success'
-            : ['pending', 'rolling_out'].includes(status) ? 'loading' : 'info';
-    element.textContent = error || (status === 'not_requested'
-        ? 'Model rollout not requested.'
-        : `Model rollout ${status.replaceAll('_', ' ')}.`);
+    form.dataset.rolloutError = error || '';
     updateInferenceSaveState(form);
     updateInferenceDeleteState(form);
     updateModelDownloadButton();
+    renderInferenceMetrics(inferenceMetrics);
 }
 
 function showWorkloadStatus(form, status, error = null) {
-    const element = form.querySelector('.workload-status');
     form.dataset.workloadStatus = status || 'provisioning';
-    element.dataset.state = status === 'failed' ? 'error'
-        : status === 'ready' ? 'success'
-            : ['provisioning', 'deleting'].includes(status) ? 'loading' : 'info';
-    element.textContent = error || `Inference workload ${form.dataset.workloadStatus.replaceAll('_', ' ')}.`;
+    const safeError = error === 'Insufficient CPU is available on eligible nodes. Lower the CPU thread request and recreate the workload.'
+        ? error
+        : error === 'Insufficient memory is available on eligible nodes. Lower the RAM request and recreate the workload.'
+            ? error
+            : error === 'Inference runtime could not allocate memory for this context. Reduce context size or provide more runtime memory, then recreate the instance.'
+                ? error
+                : error === 'Inference workload reconciliation failed; check the inference controller and retry.'
+                    ? error
+                    : null;
+    form.dataset.workloadError = safeError || (status === 'failed'
+        ? 'Inference workload reconciliation failed; check the inference controller and retry.'
+        : '');
     updateInferenceSaveState(form);
+    updateInferenceContextState(form);
     updateInferenceDeleteState(form);
+    renderInferenceMetrics(inferenceMetrics);
 }
 
 function createInferenceInstanceForm(instanceId) {
     const form = inferenceInstanceTemplate.content.firstElementChild.cloneNode(true);
-    const kind = instanceId.startsWith('gpu') ? 'GPU' : 'CPU';
     const prefix = `inference-${instanceId}`;
     form.dataset.instance = instanceId;
-    form.querySelector('h3').textContent = `${kind} instance · ${instanceId}`;
-    for (const [name, suffix] of Object.entries({ model_filename: 'model-filename' })) {
+    form.querySelector('h3').textContent = instanceId;
+    for (const [name, suffix] of Object.entries({
+        model_filename: 'model-filename',
+        context_size: 'context-size',
+    })) {
         const input = form.elements[name];
         input.id = `${prefix}-${suffix}`;
         form.querySelector(`label[for="${suffix}"]`).htmlFor = input.id;
@@ -281,8 +468,19 @@ function createInferenceInstanceForm(instanceId) {
     const applyButton = form.querySelector('button[type="submit"]');
     applyButton.textContent = 'Apply model';
     applyButton.setAttribute('aria-describedby', applyHelp.id);
+    const contextHelp = form.querySelector('.field-tooltip');
+    contextHelp.id = `${prefix}-context-size-help`;
+    form.querySelector('.field-tooltip-trigger').setAttribute('aria-describedby', contextHelp.id);
     form.addEventListener('submit', saveInferenceInstance);
     form.elements.model_filename.addEventListener('change', () => updateInferenceSaveState(form));
+    form.elements.context_size.addEventListener('input', () => {
+        form.dataset.contextRequestError = '';
+        form.dataset.contextDraft = String(Number(form.elements.context_size.value) !== Number(form.dataset.contextSize));
+        updateInferenceContextState(form);
+    });
+    form.querySelector('.apply-context-size').addEventListener('click', () => {
+        saveInferenceContext(form);
+    });
     form.querySelector('.delete-inference-instance').addEventListener('click', () => {
         deleteInferenceInstance(instanceId);
     });
@@ -319,17 +517,29 @@ function renderModelSelection(form, selectedFilename) {
 }
 
 function syncInferenceInstanceForms(instances) {
-    const existing = new Map([...inferenceInstanceList.querySelectorAll('.inference-instance')]
-        .map((form) => [form.dataset.instance, form]));
     const instanceIds = new Set();
     for (const instance of instances) {
         const instanceId = instance.config.instance_id;
         instanceIds.add(instanceId);
-        const form = existing.get(instanceId) || createInferenceInstanceForm(instanceId);
-        inferenceInstanceList.append(form);
+        const form = inferenceInstanceForms.get(instanceId) || createInferenceInstanceForm(instanceId);
+        inferenceInstanceForms.set(instanceId, form);
+        const { gpu_count: gpuCount, cpu_enabled: cpuEnabled } = instance.config;
+        form.dataset.gpuCount = String(gpuCount);
+        form.dataset.contextSize = String(instance.config.context_size);
+        if (form.dataset.contextDraft !== 'true') {
+            form.elements.context_size.value = String(instance.config.context_size);
+        }
+        const resources = [
+            gpuCount ? `${gpuCount} scheduler-selected GPU${gpuCount === 1 ? '' : 's'}` : '',
+            cpuEnabled ? 'CPU' : '',
+        ].filter(Boolean).join(' + ');
+        form.querySelector('h3').textContent = `${resources} instance · ${instanceId}`;
     }
-    for (const [instanceId, form] of existing) {
-        if (!instanceIds.has(instanceId)) form.remove();
+    for (const [instanceId, form] of inferenceInstanceForms) {
+        if (!instanceIds.has(instanceId)) {
+            form.remove();
+            inferenceInstanceForms.delete(instanceId);
+        }
     }
 }
 
@@ -338,6 +548,7 @@ function renderModelCatalog() {
     for (const filename of availableModelFilenames) {
         const option = document.createElement('option');
         option.value = filename;
+        option.textContent = filename;
         availableModels.append(option);
     }
     setStatus(modelCatalogStatus, modelInventoryLoaded
@@ -346,8 +557,8 @@ function renderModelCatalog() {
     modelDownloadFilename.disabled = !canEditInference;
     modelDownloadUrl.disabled = !canEditInference;
     newInferenceInstanceId.disabled = !canEditInference;
+    updateInferenceComputeControls();
     newInferenceContextSize.disabled = !canEditInference;
-    newInferenceThreads.disabled = !canEditInference;
     newInferenceModel.replaceChildren();
     for (const filename of availableModelFilenames) {
         const option = document.createElement('option');
@@ -356,7 +567,7 @@ function renderModelCatalog() {
         newInferenceModel.append(option);
     }
     newInferenceModel.disabled = !canEditInference || !modelInventoryLoaded;
-    updateInferenceCreateState();
+    suggestInferenceInstanceId();
     updateModelDownloadButton();
 }
 
@@ -385,10 +596,11 @@ async function loadInferenceInstances({ quiet = false } = {}) {
         if (!response.ok) throw new Error('unavailable');
         const record = await response.json();
         canEditInference = record.can_edit === true && record.preview !== true;
+        inferenceAccessLoaded = true;
         renderModelCatalog();
         syncInferenceInstanceForms(record.instances);
         for (const instance of record.instances) {
-            const form = document.querySelector(`[data-instance="${instance.config.instance_id}"]`);
+            const form = inferenceInstanceForms.get(instance.config.instance_id);
             const input = form.elements.model_filename;
             savedInferenceModels[instance.config.instance_id] = instance.config.model_filename;
             renderModelSelection(form, instance.config.model_filename);
@@ -409,9 +621,12 @@ async function loadInferenceInstances({ quiet = false } = {}) {
                 instance.config.workload_error,
             );
             updateInferenceSaveState(form);
+            updateInferenceContextState(form);
             updateInferenceDeleteState(form);
             updateModelDownloadButton();
         }
+        renderInferenceMetrics(inferenceMetrics);
+        suggestInferenceInstanceId();
         if (!quiet) setStatus(inferenceMessage, !modelInventoryLoaded
             ? 'Model availability is unavailable; selections are read-only.'
             : record.preview ? 'Local preview; live backend data is read-only.'
@@ -420,20 +635,50 @@ async function loadInferenceInstances({ quiet = false } = {}) {
             modelInventoryLoaded ? 'ready' : 'error');
     } catch {
         canEditInference = false;
-        document.querySelectorAll('.inference-instance').forEach((form) => {
+        for (const form of inferenceInstanceForms.values()) {
             form.elements.model_filename.disabled = true;
+            form.elements.context_size.disabled = true;
+            form.querySelector('.apply-context-size').disabled = true;
             updateInferenceSaveState(form);
             updateInferenceDeleteState(form);
-        });
+        }
         modelDownloadFilename.disabled = true;
         modelDownloadUrl.disabled = true;
         newInferenceInstanceId.disabled = true;
+        newInferenceCpuEnabled.disabled = true;
+        newInferenceGpuOptions.querySelectorAll('input').forEach((input) => { input.disabled = true; });
         newInferenceContextSize.disabled = true;
         newInferenceThreads.disabled = true;
+        newInferenceMemoryRequest.disabled = true;
         newInferenceModel.disabled = true;
         createInferenceInstanceButton.disabled = true;
         updateModelDownloadButton();
         setStatus(inferenceMessage, 'Inference configuration is unavailable.', 'error');
+    }
+}
+
+async function loadInferenceCapabilities() {
+    try {
+        const response = await fetch('/api/inference-capabilities', {
+            cache: 'no-store', headers: { Accept: 'application/json' },
+        });
+        if (!response.ok) throw new Error('unavailable');
+        const record = await response.json();
+        if (!Number.isInteger(record.gpu_count) || record.gpu_count < 0 || record.gpu_count > 32
+            || !Number.isInteger(record.memory_request_max_gib)
+            || record.memory_request_max_gib < 0 || record.memory_request_max_gib > 128) {
+            throw new Error('unavailable');
+        }
+        gpuCapabilitiesLoaded = true;
+        memoryRequestMaxGiB = record.memory_request_max_gib;
+        inferenceResourceAvailability.textContent = `Scheduler-available RAM snapshot: ${memoryRequestMaxGiB} GiB. It is informational; Kubernetes decides whether a request can be scheduled. GPU allocation capacity: ${record.gpu_count} allocatable unit(s); currently free units are not measured. GPU VRAM availability: unavailable; eligible-node VRAM inventory is not exposed.`;
+        renderGpuOptions(record.gpu_count);
+    } catch {
+        gpuCapabilitiesLoaded = false;
+        memoryRequestMaxGiB = null;
+        inferenceResourceAvailability.textContent = 'Scheduler-available RAM request: unavailable. GPU allocation capacity: unavailable. GPU VRAM availability: unavailable.';
+        renderGpuOptions(0);
+        updateInferenceComputeControls();
     }
 }
 
@@ -443,33 +688,45 @@ async function createInferenceInstance(event) {
     createInferenceInstanceButton.disabled = true;
     setStatus(inferenceMessage, 'Creating inference workload...', 'loading');
     try {
+        const gpuCount = newInferenceGpuOptions.querySelectorAll('input:checked').length;
         const response = await fetch('/api/inference-instances', {
             method: 'POST',
             headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 instance_id: newInferenceInstanceId.value,
+                gpu_count: gpuCount,
+                cpu_enabled: newInferenceCpuEnabled.checked,
                 model_filename: newInferenceModel.value,
+                ...(newInferenceCpuEnabled.checked
+                    ? { memory_request_gib: Number(newInferenceMemoryRequest.value) } : {}),
                 context_size: Number(newInferenceContextSize.value),
-                threads: Number(newInferenceThreads.value),
+                ...(newInferenceCpuEnabled.checked ? { threads: Number(newInferenceThreads.value) } : {}),
             }),
         });
         if (response.status === 409) throw new Error('conflict');
+        if (response.status === 422) throw new Error('rejected');
         if (!response.ok) throw new Error('unavailable');
         const record = await response.json();
         setStatus(inferenceMessage, `${record.config.instance_id} workload provisioning started.`, 'success');
         showToast(`${record.config.instance_id} workload provisioning started.`, 'success');
         newInferenceInstanceId.value = '';
-        updateInferenceCreateProfile();
+        inferenceInstanceIdManuallyEdited = false;
+        updateInferenceComputeControls();
         await loadInferenceInstances({ quiet: true });
         await loadInferenceMetrics();
     } catch (error) {
         const duplicate = error.message === 'conflict';
+        const rejected = error.message === 'rejected';
         setStatus(inferenceMessage, duplicate
             ? 'That inference instance ID already exists.'
-            : 'Inference configuration could not be created.', 'error');
+            : rejected
+                ? 'Inference request was rejected; reload capacity and check the RAM request before retrying.'
+                : 'Inference configuration could not be created.', 'error');
         showToast(duplicate
             ? 'That inference instance ID already exists.'
-            : 'Inference configuration could not be created.', 'error');
+            : rejected
+                ? 'Inference request was rejected; reload capacity and check the RAM request before retrying.'
+                : 'Inference configuration could not be created.', 'error');
     }
     updateInferenceCreateState();
 }
@@ -527,6 +784,52 @@ async function saveInferenceInstance(event) {
         showToast(`${instance.toUpperCase()} model could not be applied.`, 'error');
     }
     updateInferenceSaveState(form);
+}
+
+async function saveInferenceContext(form) {
+    const instance = form.dataset.instance;
+    const input = form.elements.context_size;
+    if (!input.reportValidity()) return;
+    const value = Number(input.value);
+    if (!Number.isInteger(value)) return;
+    form.dataset.contextSaving = 'true';
+    form.dataset.contextApplyPending = '';
+    form.dataset.contextRequestError = '';
+    updateInferenceContextState(form);
+    setStatus(inferenceMessage, `Applying ${instance.toUpperCase()} context size...`, 'loading');
+    try {
+        const response = await fetch(`/api/inference-instances/${instance}/context`, {
+            method: 'PUT',
+            headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ context_size: value }),
+        });
+        if (response.status === 409) throw new Error('conflict');
+        if (response.status === 422) throw new Error('invalid');
+        if (!response.ok) throw new Error('unavailable');
+        const record = await response.json();
+        form.dataset.contextSize = String(record.config.context_size);
+        input.value = String(record.config.context_size);
+        form.dataset.contextDraft = 'false';
+        form.dataset.contextSaving = 'false';
+        form.dataset.contextApplyPending = 'true';
+        form.querySelector('.audit-line').textContent = `Version ${record.version} | Updated ${record.updated_at} by ${record.updated_by}`;
+        showRolloutStatus(form, record.config.rollout_status, record.config.rollout_error);
+        showWorkloadStatus(form, record.config.workload_status, record.config.workload_error);
+        setStatus(inferenceMessage, `${instance.toUpperCase()} context size update queued; workload restart started.`, 'success');
+        showToast(`${instance.toUpperCase()} context size update queued.`, 'success');
+        await loadInferenceInstances({ quiet: true });
+    } catch (error) {
+        form.dataset.contextSaving = 'false';
+        const message = error.message === 'conflict'
+            ? 'Wait for the current model rollout or workload update to finish.'
+            : error.message === 'invalid'
+                ? 'Context size is invalid for this instance.'
+                : 'Context size could not be applied.';
+        form.dataset.contextRequestError = message;
+        setStatus(inferenceMessage, message, 'error');
+        showToast(message, 'error');
+    }
+    updateInferenceContextState(form);
 }
 
 async function requestInferenceModelDownload(event) {
@@ -597,9 +900,9 @@ async function pollInferenceDownloads() {
             showDownloadStatus(download.status, 'Model download status is unavailable.');
         }
     }
-    const rolloutActive = [...document.querySelectorAll('.inference-instance')].some((form) =>
+    const rolloutActive = [...inferenceInstanceForms.values()].some((form) =>
         ['pending', 'rolling_out'].includes(form.dataset.rolloutStatus));
-    const workloadActive = [...document.querySelectorAll('.inference-instance')].some((form) =>
+    const workloadActive = [...inferenceInstanceForms.values()].some((form) =>
         ['provisioning', 'deleting', 'failed'].includes(form.dataset.workloadStatus));
     if (downloadBecameTerminal || rolloutActive || workloadActive) {
         await loadInferenceInstances({ quiet: true });
@@ -623,29 +926,95 @@ function metricCell(row, value) {
     row.append(cell);
 }
 
+function setInferenceInstanceToggle(button, instanceId, expanded) {
+    button.setAttribute('aria-expanded', String(expanded));
+    button.textContent = `${instanceId.toUpperCase()} (${expanded ? 'hide' : 'show'} details)`;
+}
+
 function renderInferenceMetrics(instances) {
+    inferenceMetrics = instances;
+    const expandedInstanceIds = new Set(
+        [...inferenceMetricsBody.querySelectorAll('.inference-instance-toggle[aria-expanded="true"]')]
+            .map((button) => button.dataset.instance),
+    );
     inferenceMetricsBody.replaceChildren();
-    if (!instances.length) {
+    const metricsByInstance = new Map(instances.map((instance) => [instance.instance_id, instance]));
+    const instanceIds = [...new Set([...inferenceInstanceForms.keys(), ...metricsByInstance.keys()])];
+    if (!instanceIds.length) {
         const row = document.createElement('tr');
         const cell = document.createElement('td');
-        cell.colSpan = 4;
+        cell.colSpan = 5;
         cell.textContent = 'Metrics unavailable.';
         row.append(cell);
         inferenceMetricsBody.append(row);
         return;
     }
-    for (const instance of instances) {
+    for (const instanceId of instanceIds) {
+        const instance = metricsByInstance.get(instanceId);
+        const form = inferenceInstanceForms.get(instanceId);
+        const expanded = expandedInstanceIds.has(instanceId);
         const row = document.createElement('tr');
-        metricCell(row, instance.instance_id.toUpperCase());
-        const cpu = formatMetric(instance.cpu_utilization_percent, (value) => `${value.toFixed(1)}%`);
-        const gpu = formatMetric(instance.gpu_utilization_percent, (value) => `${value.toFixed(1)}%`);
+        const instanceCell = document.createElement('td');
+        const toggle = document.createElement('button');
+        toggle.className = 'inference-instance-toggle';
+        toggle.type = 'button';
+        toggle.dataset.instance = instanceId;
+        const detailsId = `inference-details-${instanceId}`;
+        toggle.setAttribute('aria-controls', detailsId);
+        setInferenceInstanceToggle(toggle, instanceId, expanded);
+        instanceCell.append(toggle);
+        row.append(instanceCell);
+        const detailsRow = document.createElement('tr');
+        detailsRow.className = 'inference-instance-details';
+        detailsRow.id = detailsId;
+        detailsRow.hidden = !expanded;
+        const detailsCell = document.createElement('td');
+        detailsCell.colSpan = 5;
+        if (form) detailsCell.append(form);
+        else detailsCell.textContent = 'Instance configuration is unavailable.';
+        detailsRow.append(detailsCell);
+        toggle.addEventListener('click', () => {
+            const isExpanded = toggle.getAttribute('aria-expanded') !== 'true';
+            detailsRow.hidden = !isExpanded;
+            setInferenceInstanceToggle(toggle, instanceId, isExpanded);
+        });
+        const statusCell = document.createElement('td');
+        statusCell.className = 'inference-status-cell';
+        const workloadStatus = form?.dataset.workloadStatus || 'unavailable';
+        const rolloutStatus = form?.dataset.rolloutStatus || 'unavailable';
+        const workloadLine = document.createElement('p');
+        workloadLine.className = 'workload-status';
+        workloadLine.setAttribute('role', 'status');
+        workloadLine.setAttribute('aria-live', 'polite');
+        workloadLine.textContent = form?.dataset.workloadError
+            ? `Workload failed: ${form.dataset.workloadError}`
+            : `Workload ${workloadStatus.replaceAll('_', ' ')}`;
+        workloadLine.dataset.state = workloadStatus === 'failed' || form?.dataset.workloadError
+            ? 'error'
+            : ['provisioning', 'deleting'].includes(workloadStatus) ? 'loading'
+                : workloadStatus === 'ready' ? 'success' : 'info';
+        const rolloutLine = document.createElement('p');
+        rolloutLine.className = 'rollout-status';
+        rolloutLine.setAttribute('role', 'status');
+        rolloutLine.setAttribute('aria-live', 'polite');
+        rolloutLine.textContent = form?.dataset.rolloutError
+            ? `Model rollout failed: ${form.dataset.rolloutError}`
+            : `Model rollout ${rolloutStatus === 'not_requested' ? 'not requested' : rolloutStatus.replaceAll('_', ' ')}`;
+        rolloutLine.dataset.state = rolloutStatus === 'failed' || form?.dataset.rolloutError
+            ? 'error'
+            : ['pending', 'rolling_out'].includes(rolloutStatus) ? 'loading'
+                : rolloutStatus === 'ready' ? 'success' : 'info';
+        statusCell.append(workloadLine, rolloutLine);
+        row.append(statusCell);
+        const cpu = formatMetric(instance?.cpu_utilization_percent, (value) => `${value.toFixed(1)}%`);
+        const gpu = formatMetric(instance?.gpu_utilization_percent, (value) => `${value.toFixed(1)}%`);
         metricCell(row, `CPU: ${cpu} | GPU: ${gpu}`);
-        const ram = formatMetric(instance.ram_used_bytes, formatBytes);
-        const used = formatMetric(instance.vram_used_bytes, formatBytes);
-        const total = formatMetric(instance.vram_total_bytes, formatBytes);
+        const ram = formatMetric(instance?.ram_used_bytes, formatBytes);
+        const used = formatMetric(instance?.vram_used_bytes, formatBytes);
+        const total = formatMetric(instance?.vram_total_bytes, formatBytes);
         metricCell(row, `RAM: ${ram} | VRAM used: ${used}; total: ${total}`);
-        metricCell(row, instance.sampled_at ? new Date(instance.sampled_at).toLocaleString() : 'Unavailable');
-        inferenceMetricsBody.append(row);
+        metricCell(row, instance?.sampled_at ? new Date(instance.sampled_at).toLocaleString() : 'Unavailable');
+        inferenceMetricsBody.append(row, detailsRow);
     }
 }
 
@@ -689,6 +1058,36 @@ function updateRosterSaveState() {
             ? 'Reassign this profile before removing it.'
             : !hasAlternative ? 'Keep at least one profile for each workflow role.' : 'Remove profile';
     });
+}
+
+function updateInstanceAssignmentOptions() {
+    rosterSummary.querySelectorAll('[data-role-instance-assignment]').forEach((select) => {
+        const role = select.dataset.roleInstanceAssignment;
+        const selected = rosterDraft.instance_assignments[role];
+        select.replaceChildren();
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = availableRosterInstances.length
+            ? 'Not assigned'
+            : 'No usable instances available';
+        select.append(placeholder);
+        if (selected && !availableRosterInstances.includes(selected)) {
+            const unavailable = document.createElement('option');
+            unavailable.value = selected;
+            unavailable.textContent = `Unavailable instance (${selected})`;
+            unavailable.disabled = true;
+            select.append(unavailable);
+        }
+        for (const instanceId of availableRosterInstances) {
+            const option = document.createElement('option');
+            option.value = instanceId;
+            option.textContent = instanceId;
+            select.append(option);
+        }
+        select.value = selected || '';
+        select.disabled = !canEditRoster;
+    });
+    updateRosterSaveState();
 }
 
 function updateAssignmentOptions() {
@@ -849,7 +1248,7 @@ function renderRoster() {
     assignmentTableWrap.className = 'roster-table-wrap';
     const assignments = document.createElement('table');
     assignments.className = 'roster-table';
-    assignments.innerHTML = '<thead><tr><th scope="col">Workflow role</th><th scope="col">Assigned profile</th><th scope="col">Required tool profile</th></tr></thead>';
+    assignments.innerHTML = '<thead><tr><th scope="col">Workflow role</th><th scope="col">Assigned profile</th><th scope="col">Inference instance</th><th scope="col">Required tool profile</th></tr></thead>';
     const assignmentBody = document.createElement('tbody');
     for (const role of roles) {
         const row = document.createElement('tr');
@@ -868,11 +1267,25 @@ function renderRoster() {
             markRosterChanged();
         });
         profileCell.append(select);
+        const instanceCell = document.createElement('td');
+        const instanceSelect = document.createElement('select');
+        instanceSelect.className = 'role-assignment';
+        instanceSelect.dataset.roleInstanceAssignment = role;
+        instanceSelect.setAttribute('aria-label', `Inference instance for ${role}`);
+        instanceSelect.addEventListener('change', () => {
+            if (instanceSelect.value) {
+                rosterDraft.instance_assignments[role] = instanceSelect.value;
+            } else {
+                delete rosterDraft.instance_assignments[role];
+            }
+            markRosterChanged();
+        });
+        instanceCell.append(instanceSelect);
         const toolCell = document.createElement('td');
         const toolCode = document.createElement('code');
         toolCode.textContent = toolProfiles[role];
         toolCell.append(toolCode);
-        row.append(roleCell, profileCell, toolCell);
+        row.append(roleCell, profileCell, instanceCell, toolCell);
         assignmentBody.append(row);
     }
     assignments.append(assignmentBody);
@@ -894,14 +1307,21 @@ function renderRoster() {
     }
     rosterSummary.append(assignmentHeading, assignmentTableWrap, profileHeading, profileIntro, profiles);
     updateAssignmentOptions();
+    updateInstanceAssignmentOptions();
 }
 
 function applyRosterRecord(record) {
     canEditRoster = record.can_edit === true && record.preview !== true;
     rosterRevision = record.revision;
+    availableRosterInstances = record.available_instances;
     rosterDraft = record.roster
         ? JSON.parse(JSON.stringify(record.roster))
-        : { agents: [], assignments: Object.fromEntries(roles.map((role) => [role, ''])) };
+        : {
+            agents: [],
+            assignments: Object.fromEntries(roles.map((role) => [role, ''])),
+            instance_assignments: {},
+        };
+    rosterDraft.instance_assignments ??= {};
     rosterDirty = false;
     renderRoster();
     updateRosterSaveState();
@@ -922,7 +1342,8 @@ async function loadAgentRoster() {
             : canEditRoster ? 'Organization owner access verified.' : 'Organization owner access is required to save changes.', 'ready');
     } catch {
         canEditRoster = false;
-        rosterDraft = { agents: [], assignments: {} };
+        availableRosterInstances = [];
+        rosterDraft = { agents: [], assignments: {}, instance_assignments: {} };
         saveRoster.disabled = true;
         addProfileButton.disabled = true;
         addProfileRole.disabled = true;
@@ -982,8 +1403,8 @@ async function saveAgentRoster(event) {
             return;
         }
         if (response.status === 422) {
-            setStatus(rosterMessage, 'Roster validation failed. Check profile fields, skill IDs, and role assignments.', 'error');
-            showToast('Roster validation failed. Check profile fields and assignments.', 'error');
+            setStatus(rosterMessage, 'Roster validation failed. Check profile fields and select a usable inference instance for every role.', 'error');
+            showToast('Select a usable inference instance for every role.', 'error');
             updateRosterSaveState();
             return;
         }
@@ -1013,10 +1434,25 @@ if (timeoutInput) {
 
 if (inferenceInstanceCreateForm) {
     inferenceInstanceCreateForm.addEventListener('submit', createInferenceInstance);
-    newInferenceInstanceId.addEventListener('input', updateInferenceCreateProfile);
-    newInferenceModel.addEventListener('change', updateInferenceCreateState);
-    newInferenceContextSize.addEventListener('input', updateInferenceCreateState);
-    newInferenceThreads.addEventListener('input', updateInferenceCreateState);
+    newInferenceGpuToggle.addEventListener('click', () => {
+        setGpuSelectionOpen(newInferenceGpuPanel.hidden);
+    });
+    newInferenceGpuSelection.addEventListener('focusout', (event) => {
+        if (!newInferenceGpuSelection.contains(event.relatedTarget)) setGpuSelectionOpen(false);
+    });
+    document.addEventListener('pointerdown', (event) => {
+        if (!newInferenceGpuSelection.contains(event.target)) setGpuSelectionOpen(false);
+    });
+    document.addEventListener('keydown', handleGpuSelectionKeydown);
+    newInferenceInstanceId.addEventListener('input', () => {
+        inferenceInstanceIdManuallyEdited = true;
+        updateInferenceCreateState();
+    });
+    newInferenceCpuEnabled.addEventListener('change', updateInferenceComputeControls);
+    newInferenceModel.addEventListener('change', suggestInferenceInstanceId);
+    newInferenceContextSize.addEventListener('input', suggestInferenceInstanceId);
+    newInferenceThreads.addEventListener('input', suggestInferenceInstanceId);
+    newInferenceMemoryRequest.addEventListener('input', updateInferenceCreateState);
     modelDownloadForm.addEventListener('submit', requestInferenceModelDownload);
     modelDownloadFilename.addEventListener('input', () => {
         modelDownloadFilenameManuallyEdited = true;
@@ -1024,6 +1460,7 @@ if (inferenceInstanceCreateForm) {
     });
     modelDownloadUrl.addEventListener('input', suggestModelFilenameFromUrl);
     loadInferenceInstances();
+    loadInferenceCapabilities();
     loadInferenceMetrics();
     window.setInterval(pollInferenceDownloads, 3000);
     window.setInterval(loadInferenceMetrics, 15000);

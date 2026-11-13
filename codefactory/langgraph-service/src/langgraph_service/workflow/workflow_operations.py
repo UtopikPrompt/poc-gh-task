@@ -892,6 +892,18 @@ def _complete(
 ) -> dict[str, object]:
     snapshot = state.get("agent_roster_snapshot")
     profiles = snapshot.get("profiles") if isinstance(snapshot, Mapping) else None
+    instance_assignments = (
+        snapshot.get("instance_assignments") if isinstance(snapshot, Mapping) else None
+    )
+    instance_id = (
+        instance_assignments.get(role_id)
+        if isinstance(instance_assignments, Mapping)
+        else None
+    )
+    if not isinstance(instance_id, str) or not instance_id:
+        raise ValueError(
+            f"no inference instance is assigned to workflow role '{role_id}'"
+        )
     profile = profiles.get(role_id) if isinstance(profiles, Mapping) else None
     profile_prompt = (
         profile.get("prompt_content") if isinstance(profile, Mapping) else None
@@ -918,12 +930,14 @@ def _complete(
     raw_config = state.get("agent_config")
     if raw_config is None:
         return provider.complete(
+            instance_id=instance_id,
             prompt=prompt,
             response_schema=response_schema,
             max_tokens=max_tokens,
         )
     config = AgentConfig.model_validate(raw_config)
     return provider.complete(
+        instance_id=instance_id,
         prompt=prompt,
         response_schema=response_schema,
         max_tokens=max_tokens,

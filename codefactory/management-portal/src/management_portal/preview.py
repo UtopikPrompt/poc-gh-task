@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from management_portal.router import (
     ASSETS_DIRECTORY,
+    INFERENCE_HTML,
     PORTAL_HTML,
     SETTINGS_HTML,
     AgentConfigRecord,
@@ -51,9 +52,11 @@ def create_app(settings: PortalSettings | None = None) -> FastAPI:
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
-        elif request.url.path in {"/", "/settings"} or request.url.path.startswith(
-            "/management-portal/assets/"
-        ):
+        elif request.url.path in {
+            "/",
+            "/settings",
+            "/inference",
+        } or request.url.path.startswith("/management-portal/assets/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
 
@@ -64,6 +67,10 @@ def create_app(settings: PortalSettings | None = None) -> FastAPI:
     @app.get("/settings", response_class=HTMLResponse)
     async def settings_page() -> HTMLResponse:
         return HTMLResponse(SETTINGS_HTML)
+
+    @app.get("/inference", response_class=HTMLResponse)
+    async def inference_page() -> HTMLResponse:
+        return HTMLResponse(INFERENCE_HTML)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

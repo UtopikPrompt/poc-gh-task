@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from langgraph_service.inference_config import InferenceInstance
+
 AgentRole = Literal["context", "planning", "risk", "implementation", "repair"]
 ModelProfile = Literal["local_llama_cpp"]
 ToolProfile = Literal[
@@ -55,12 +57,15 @@ class AgentRoster(BaseModel):
 
     agents: list[AgentProfile] = Field(min_length=1, max_length=20)
     assignments: dict[str, str]
+    instance_assignments: dict[str, InferenceInstance]
 
     @model_validator(mode="after")
     def validate_assignments(self) -> AgentRoster:
         roles = set(ROLE_TOOL_PROFILES)
         if set(self.assignments) != roles:
             raise ValueError("assignments must include every supported workflow role")
+        if not set(self.instance_assignments).issubset(roles):
+            raise ValueError("instance_assignments contains an unsupported role")
         agents_by_id = {agent.agent_id: agent for agent in self.agents}
         if len(agents_by_id) != len(self.agents):
             raise ValueError("agent_id values must be unique")

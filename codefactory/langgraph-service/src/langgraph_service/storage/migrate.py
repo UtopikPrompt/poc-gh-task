@@ -33,6 +33,14 @@ MIGRATION_FILES = (
     "015_inference_instance_lifecycle.sql",
     "016_inference_workload_lifecycle.sql",
     "017_inference_runtime_options.sql",
+    "018_explicit_inference_compute.sql",
+    "019_inference_resource_selections.sql",
+    "020_large_inference_context.sql",
+    "021_inference_memory_request.sql",
+    "022_inference_context_without_profile_cap.sql",
+    "023_inference_cpu_request.sql",
+    "024_inference_unschedulable_memory.sql",
+    "025_agent_roster_instance_assignments.sql",
 )
 INCREMENTAL_MIGRATION_FILES = (
     "009_inference_instance_config.sql",
@@ -46,6 +54,22 @@ INFERENCE_MODEL_APPLY_MIGRATION_FILES = ("014_inference_model_apply.sql",)
 INFERENCE_INSTANCE_LIFECYCLE_MIGRATION_FILES = ("015_inference_instance_lifecycle.sql",)
 INFERENCE_WORKLOAD_LIFECYCLE_MIGRATION_FILES = ("016_inference_workload_lifecycle.sql",)
 INFERENCE_RUNTIME_OPTIONS_MIGRATION_FILES = ("017_inference_runtime_options.sql",)
+INFERENCE_COMPUTE_SELECTION_MIGRATION_FILES = ("018_explicit_inference_compute.sql",)
+INFERENCE_RESOURCE_SELECTION_MIGRATION_FILES = (
+    "019_inference_resource_selections.sql",
+)
+INFERENCE_CONTEXT_SIZE_MIGRATION_FILES = ("020_large_inference_context.sql",)
+INFERENCE_MEMORY_REQUEST_MIGRATION_FILES = ("021_inference_memory_request.sql",)
+INFERENCE_CONTEXT_WITHOUT_PROFILE_CAP_MIGRATION_FILES = (
+    "022_inference_context_without_profile_cap.sql",
+)
+INFERENCE_CPU_REQUEST_MIGRATION_FILES = ("023_inference_cpu_request.sql",)
+INFERENCE_UNSCHEDULABLE_MEMORY_MIGRATION_FILES = (
+    "024_inference_unschedulable_memory.sql",
+)
+AGENT_ROSTER_INSTANCE_ASSIGNMENTS_MIGRATION_FILES = (
+    "025_agent_roster_instance_assignments.sql",
+)
 INFERENCE_WORKLOAD_LIFECYCLE_SETUP_MIGRATION_FILES = (
     *INFERENCE_INSTANCE_LIFECYCLE_MIGRATION_FILES,
     *INFERENCE_WORKLOAD_LIFECYCLE_MIGRATION_FILES,
@@ -59,6 +83,14 @@ MIGRATION_PROFILES = {
     "inference-015": INFERENCE_INSTANCE_LIFECYCLE_MIGRATION_FILES,
     "inference-016": INFERENCE_WORKLOAD_LIFECYCLE_MIGRATION_FILES,
     "inference-017": INFERENCE_RUNTIME_OPTIONS_MIGRATION_FILES,
+    "inference-018": INFERENCE_COMPUTE_SELECTION_MIGRATION_FILES,
+    "inference-019": INFERENCE_RESOURCE_SELECTION_MIGRATION_FILES,
+    "inference-020": INFERENCE_CONTEXT_SIZE_MIGRATION_FILES,
+    "inference-021": INFERENCE_MEMORY_REQUEST_MIGRATION_FILES,
+    "inference-022": INFERENCE_CONTEXT_WITHOUT_PROFILE_CAP_MIGRATION_FILES,
+    "inference-023": INFERENCE_CPU_REQUEST_MIGRATION_FILES,
+    "inference-024": INFERENCE_UNSCHEDULABLE_MEMORY_MIGRATION_FILES,
+    "agent-roster-025": AGENT_ROSTER_INSTANCE_ASSIGNMENTS_MIGRATION_FILES,
     "inference-015-016": INFERENCE_WORKLOAD_LIFECYCLE_SETUP_MIGRATION_FILES,
 }
 

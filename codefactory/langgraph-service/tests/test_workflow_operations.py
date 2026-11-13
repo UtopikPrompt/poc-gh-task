@@ -8,10 +8,11 @@ from langgraph_service.integrations.github_client import (
     build_submit_proposal_operation,
 )
 from langgraph_service.workflow.task_graph import build_task_graph
+from langgraph_service.workflow.operations import WorkflowOperations
 from langgraph_service.workflow.workflow_operations import (
     _complete,
     _restore_hunk_from_base,
-    make_operations,
+    make_operations as _make_operations,
 )
 
 
@@ -19,11 +20,47 @@ class ScriptedProvider:
     def __init__(self, outputs):
         self.outputs = list(outputs)
         self.prompts = []
+        self.instance_ids = []
 
-    def complete(self, *, prompt, response_schema, max_tokens):
+    def complete(self, *, instance_id, prompt, response_schema, max_tokens):
+        self.instance_ids.append(instance_id)
         self.prompts.append((prompt, response_schema, max_tokens))
         output = self.outputs.pop(0)
         return output
+
+
+def make_operations(*, github_client, proposal_provider):
+    operations = _make_operations(
+        github_client=github_client,
+        proposal_provider=proposal_provider,
+    )
+    snapshot = {
+        "profiles": {},
+        "instance_assignments": {
+            role: "cpu"
+            for role in ("context", "planning", "risk", "implementation", "repair")
+        },
+    }
+
+    def with_test_assignments(operation):
+        if operation is None:
+            return None
+
+        def invoke(state):
+            assigned_state = dict(state)
+            assigned_state.setdefault("agent_roster_snapshot", snapshot)
+            return operation(assigned_state)
+
+        return invoke
+
+    return WorkflowOperations(
+        gather_context=with_test_assignments(operations.gather_context),
+        create_plan=with_test_assignments(operations.create_plan),
+        assess_risk=with_test_assignments(operations.assess_risk),
+        prepare_changes=with_test_assignments(operations.prepare_changes),
+        repair_changes=with_test_assignments(operations.repair_changes),
+        request_human_feedback=operations.request_human_feedback,
+    )
 
 
 def _proposal_change(operation, content):
@@ -40,6 +77,7 @@ def test_model_call_uses_selected_role_profile_from_task_snapshot():
         {
             "agent_roster_snapshot": {
                 "revision": 4,
+                "instance_assignments": {"planning": "cpu"},
                 "profiles": {
                     "planning": {
                         "name": "Planner",
@@ -59,6 +97,23 @@ def test_model_call_uses_selected_role_profile_from_task_snapshot():
     assert "Planner" in provider.prompts[0][0]
     assert "Builds implementation plans." in provider.prompts[0][0]
     assert "Prefer a concise plan." in provider.prompts[0][0]
+    assert provider.instance_ids == ["cpu"]
+
+
+def test_model_call_rejects_a_role_without_an_instance_assignment():
+    provider = ScriptedProvider([])
+
+    with pytest.raises(ValueError, match="no inference instance is assigned.*risk"):
+        _complete(
+            provider,
+            {"agent_roster_snapshot": {"profiles": {}, "instance_assignments": {}}},
+            prompt="Base instruction",
+            response_schema={"type": "object"},
+            max_tokens=20,
+            role_id="risk",
+        )
+
+    assert provider.instance_ids == []
 
 
 def test_restore_hunk_matches_unique_proposal_context_after_line_shift():
@@ -1223,16 +1278,19 @@ def test_agent_timeout_override_reaches_existing_model_completion_call():
     class TimeoutProvider:
         def __init__(self):
             self.timeout_seconds = None
+            self.instance_id = None
 
         def complete(
             self,
             *,
+            instance_id,
             prompt,
             response_schema,
             max_tokens,
             timeout_seconds=None,
         ):
             self.timeout_seconds = timeout_seconds
+            self.instance_id = instance_id
             return {
                 "summary": "Implement the task.",
                 "steps": ["Update the task."],
@@ -1254,6 +1312,7 @@ def test_agent_timeout_override_reaches_existing_model_completion_call():
 
     assert result["summary"] == "Implement the task."
     assert provider.timeout_seconds == 75
+    assert provider.instance_id == "cpu"
 
 
 def test_secret_like_issue_content_fails_before_github_or_model_requests():

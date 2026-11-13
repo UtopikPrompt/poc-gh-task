@@ -23,6 +23,48 @@ def _render_environment(environment: str) -> list[dict[str, object]]:
     return list(yaml.safe_load_all(rendered))
 
 
+def test_inference_diagnostics_rbac_grants_only_required_reads():
+    resources = _render_environment("dev")
+    role = next(
+        resource
+        for resource in resources
+        if resource.get("kind") == "Role"
+        and resource.get("metadata", {}).get("name")
+        == "codefactory-langgraph-inference-diagnostics"
+    )
+    binding = next(
+        resource
+        for resource in resources
+        if resource.get("kind") == "RoleBinding"
+        and resource.get("metadata", {}).get("name")
+        == "codefactory-langgraph-inference-diagnostics"
+    )
+    deployment = next(
+        resource
+        for resource in resources
+        if resource.get("kind") == "Deployment"
+        and resource.get("metadata", {}).get("name") == "langgraph-service"
+    )
+
+    assert role["metadata"]["namespace"] == "inference"
+    assert role["rules"] == [
+        {"apiGroups": [""], "resources": ["pods", "events"], "verbs": ["list"]},
+        {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]},
+    ]
+    assert binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "codefactory-langgraph-inference-diagnostics",
+    }
+    assert binding["subjects"] == [
+        {
+            "kind": "ServiceAccount",
+            "name": deployment["spec"]["template"]["spec"]["serviceAccountName"],
+            "namespace": "codefactory",
+        }
+    ]
+
+
 def test_inference_kustomizations_publish_templates_not_live_workloads():
     paths = (
         INFERENCE_KUBERNETES_ROOT,
@@ -199,23 +241,35 @@ def test_postgres_and_migration_job_are_bundled_in_every_environment():
         assert [container["name"] for container in job_spec["initContainers"]] == [
             "copy-github-migrations",
             "copy-langgraph-migration",
+            "copy-inference-resource-migrations",
         ]
         assert (
             "003_github_task_installation.sql"
             in job_spec["initContainers"][0]["args"][0]
         )
         langgraph_migration_copy = job_spec["initContainers"][1]["args"][0]
+        resource_migration_copy = job_spec["initContainers"][2]["args"][0]
         assert "013_global_model_downloads.sql" in langgraph_migration_copy
         assert "014_inference_model_apply.sql" in langgraph_migration_copy
         assert "015_inference_instance_lifecycle.sql" in langgraph_migration_copy
         assert "016_inference_workload_lifecycle.sql" in langgraph_migration_copy
+        assert "017_inference_runtime_options.sql" in langgraph_migration_copy
+        assert "018_explicit_inference_compute.sql" in langgraph_migration_copy
+        assert "019_inference_resource_selections.sql" in langgraph_migration_copy
+        assert "020_large_inference_context.sql" in langgraph_migration_copy
+        assert (
+            "022_inference_context_without_profile_cap.sql" in resource_migration_copy
+        )
+        assert "023_inference_cpu_request.sql" in resource_migration_copy
+        assert "024_inference_unschedulable_memory.sql" in resource_migration_copy
+        assert "025_agent_roster_instance_assignments.sql" in resource_migration_copy
         if environment == "dev":
             migration_profile = next(
                 item["value"]
                 for item in job_spec["containers"][0]["env"]
                 if item["name"] == "MIGRATION_PROFILE"
             )
-            assert migration_profile == "inference-015-016"
+            assert migration_profile == "agent-roster-025"
         assert job_spec["containers"][0]["command"] == [
             "python",
             "-m",
@@ -443,3 +497,18 @@ def test_agent_roster_migration_is_registered_and_bundled():
     assert (
         "cp /app/migrations/003_agent_roster.sql /migrations/003_agent_roster.sql"
     ) in migration_job
+
+    incremental_migration = (
+        REPOSITORY_ROOT
+        / "codefactory/langgraph-service/migrations/025_agent_roster_instance_assignments.sql"
+    ).read_text()
+    migration_profile = (
+        REPOSITORY_ROOT
+        / "infra-codefactory/kubernetes/environments/dev/database-migrations-profile.yaml"
+    ).read_text()
+    assert "NOT (roster_document ? 'instance_assignments')" in incremental_migration
+    assert (
+        "cp /app/migrations/025_agent_roster_instance_assignments.sql "
+        "/migrations/025_agent_roster_instance_assignments.sql"
+    ) in migration_job
+    assert "value: agent-roster-025" in migration_profile

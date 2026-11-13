@@ -5,5 +5,6 @@ resources:
 - service-config.yaml
 - database-config.yaml
 - github-settings.yaml
+- inference-gpu-inventory-reader.yaml
 - postgres.yaml
 - database-migrations.yaml

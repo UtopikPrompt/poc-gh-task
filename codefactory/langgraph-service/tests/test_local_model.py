@@ -2,13 +2,22 @@ import json
 
 import httpx
 import pytest
+from langgraph_service.inference_config import inference_service_url
 from langgraph_service.providers.local_model import (
-    CPU_LLAMA_CPP_URL,
     DEFAULT_LLAMA_CPP_URL,
     LocalLlamaCppProposalProvider,
     READINESS_TIMEOUT_SECONDS,
     SSE_PING_INTERVAL_SECONDS,
 )
+
+
+def _provider(transport):
+    return LocalLlamaCppProposalProvider(
+        transport=transport,
+        instance_url_resolver=lambda instance_id: inference_service_url(
+            instance_id, 0 if instance_id == "cpu" else 1
+        ),
+    )
 
 
 def _envelope(content, **overrides):
@@ -59,10 +68,11 @@ def test_provider_posts_deterministic_schema_request_to_internal_completion():
             },
         )
 
-    provider = LocalLlamaCppProposalProvider(transport=httpx.MockTransport(handle))
+    provider = _provider(httpx.MockTransport(handle))
     schema = {"type": "object", "required": ["paths"]}
     try:
         result = provider.complete(
+            instance_id="gpu",
             prompt="bounded prompt",
             response_schema=schema,
             max_tokens=1024,
@@ -95,9 +105,10 @@ def test_provider_selects_curated_cpu_profile_endpoint():
         requests.append(request)
         return _stream_response(_envelope('{"ok":true}', tokens_predicted=1))
 
-    provider = LocalLlamaCppProposalProvider(transport=httpx.MockTransport(handle))
+    provider = _provider(httpx.MockTransport(handle))
     try:
         assert provider.complete(
+            instance_id="cpu",
             prompt="prompt",
             response_schema={"type": "object"},
             max_tokens=20,
@@ -106,7 +117,7 @@ def test_provider_selects_curated_cpu_profile_endpoint():
     finally:
         provider.close()
 
-    assert str(requests[0].url) == f"{CPU_LLAMA_CPP_URL}/completion"
+    assert str(requests[0].url) == f"{inference_service_url('cpu', 0)}/completion"
 
 
 @pytest.mark.parametrize(
@@ -125,12 +136,11 @@ def test_provider_fails_closed_on_invalid_or_incomplete_responses(envelope, mess
     for field in ("stop", "truncated", "tokens_predicted"):
         if field in envelope:
             event[field] = envelope[field]
-    provider = LocalLlamaCppProposalProvider(
-        transport=httpx.MockTransport(lambda _: _stream_response(event))
-    )
+    provider = _provider(httpx.MockTransport(lambda _: _stream_response(event)))
     try:
         with pytest.raises(ValueError, match=message):
             provider.complete(
+                instance_id="gpu",
                 prompt="prompt",
                 response_schema={"type": "object"},
                 max_tokens=1024,
@@ -140,8 +150,8 @@ def test_provider_fails_closed_on_invalid_or_incomplete_responses(envelope, mess
 
 
 def test_provider_rejects_non_object_content_external_urls_and_oversized_response():
-    provider = LocalLlamaCppProposalProvider(
-        transport=httpx.MockTransport(
+    provider = _provider(
+        httpx.MockTransport(
             lambda _: _stream_response(
                 {
                     "content": "[]",
@@ -156,6 +166,7 @@ def test_provider_rejects_non_object_content_external_urls_and_oversized_respons
     try:
         with pytest.raises(ValueError, match="JSON object"):
             provider.complete(
+                instance_id="gpu",
                 prompt="prompt",
                 response_schema={"type": "object"},
                 max_tokens=1024,
@@ -166,8 +177,8 @@ def test_provider_rejects_non_object_content_external_urls_and_oversized_respons
     with pytest.raises(ValueError, match="private or cluster-local"):
         LocalLlamaCppProposalProvider(base_url="https://inference.example.com")
 
-    oversized = LocalLlamaCppProposalProvider(
-        transport=httpx.MockTransport(
+    oversized = _provider(
+        httpx.MockTransport(
             lambda _: httpx.Response(
                 200,
                 content=b"data: " + b"x" * (512 * 1024 + 1) + b"\n\n",
@@ -178,6 +189,7 @@ def test_provider_rejects_non_object_content_external_urls_and_oversized_respons
     try:
         with pytest.raises(ValueError, match="response exceeds"):
             oversized.complete(
+                instance_id="gpu",
                 prompt="prompt",
                 response_schema={"type": "object"},
                 max_tokens=1024,
@@ -212,8 +224,24 @@ def test_provider_readiness_reports_transport_outage():
     def fail(request):
         raise httpx.ConnectError("unavailable", request=request)
 
-    provider = LocalLlamaCppProposalProvider(transport=httpx.MockTransport(fail))
+    provider = _provider(httpx.MockTransport(fail))
     try:
         assert provider.is_ready() is False
+    finally:
+        provider.close()
+
+
+def test_provider_does_not_fall_back_when_instance_routing_is_unconfigured():
+    provider = LocalLlamaCppProposalProvider()
+    try:
+        with pytest.raises(
+            ValueError, match="runtime instance routing is not configured"
+        ):
+            provider.complete(
+                instance_id="gpu",
+                prompt="prompt",
+                response_schema={"type": "object"},
+                max_tokens=20,
+            )
     finally:
         provider.close()

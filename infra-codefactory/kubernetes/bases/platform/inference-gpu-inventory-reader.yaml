@@ -1,0 +1,73 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: langgraph-gpu-inventory-reader
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/name: langgraph-service
+    app.kubernetes.io/part-of: codefactory
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: codefactory-langgraph-gpu-inventory-reader
+  labels:
+    app.kubernetes.io/name: langgraph-service
+    app.kubernetes.io/part-of: codefactory
+rules:
+- apiGroups: [ "" ]
+  resources: [ "nodes" ]
+  verbs: [ "list" ]
+- apiGroups: [ "" ]
+  resources: [ "pods" ]
+  verbs: [ "list" ]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: codefactory-langgraph-gpu-inventory-reader
+  labels:
+    app.kubernetes.io/name: langgraph-service
+    app.kubernetes.io/part-of: codefactory
+subjects:
+- kind: ServiceAccount
+  name: langgraph-gpu-inventory-reader
+  namespace: codefactory
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: codefactory-langgraph-gpu-inventory-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: codefactory-langgraph-inference-diagnostics
+  namespace: inference
+  labels:
+    app.kubernetes.io/name: langgraph-service
+    app.kubernetes.io/part-of: codefactory
+rules:
+- apiGroups: [ "" ]
+  resources: [ "pods", "events" ]
+  verbs: [ "list" ]
+- apiGroups: [ "" ]
+  resources: [ "pods/log" ]
+  verbs: [ "get" ]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: codefactory-langgraph-inference-diagnostics
+  namespace: inference
+  labels:
+    app.kubernetes.io/name: langgraph-service
+    app.kubernetes.io/part-of: codefactory
+subjects:
+- kind: ServiceAccount
+  name: langgraph-gpu-inventory-reader
+  namespace: codefactory
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: codefactory-langgraph-inference-diagnostics

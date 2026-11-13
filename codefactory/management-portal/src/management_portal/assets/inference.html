@@ -32,62 +32,138 @@
                     </p>
                 </div>
             </div>
+            <h3>Inference metrics</h3>
+            <div class="table-wrap inference-metrics-wrap">
+                <table aria-label="Per-instance inference metrics">
+                    <thead>
+                        <tr>
+                            <th scope="col">Instance</th>
+                            <th scope="col">Status</th>
+                            <th scope="col">CPU / GPU</th>
+                            <th scope="col">RAM / VRAM</th>
+                            <th scope="col">Sampled</th>
+                        </tr>
+                    </thead>
+                    <tbody id="inference-metrics-body">
+                        <tr>
+                            <td colspan="5">Metrics unavailable.</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <p id="inference-metrics-message" class="audit-line" role="status" aria-live="polite"></p>
             <form id="model-download-form" class="shared-model-download">
                 <h3>Download to shared storage</h3>
-                <p id="model-catalog-status" class="audit-line" role="status" aria-live="polite">Loading shared
-                    models...</p>
+                <p id="model-catalog-status" class="audit-line model-catalog-status" role="status" aria-live="polite">
+                    Loading model catalog...</p>
                 <div class="shared-download-fields">
-                    <div>
+                    <div class="shared-download-url">
                         <label for="model-download-url">Hugging Face model file URL</label>
                         <input id="model-download-url" name="model_url" type="url" required maxlength="4096"
                             autocomplete="off" aria-describedby="model-download-help" disabled>
-                        <p id="model-download-help" class="audit-line">The verified GGUF is added to shared storage.
-                            Assign it to an instance separately with Apply model.</p>
                     </div>
-                    <div>
+                    <div class="shared-download-filename">
                         <label for="model-download-filename">Save as</label>
                         <input id="model-download-filename" name="model_filename" type="text" required
                             pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf" maxlength="204" list="available-models"
                             autocomplete="off" disabled>
                         <datalist id="available-models"></datalist>
                     </div>
-                </div>
-                <div class="config-controls download-controls">
                     <button class="download-model" type="submit" disabled>Download</button>
-                    <span id="download-status" class="download-status" role="status" aria-live="polite">No download
-                        requested.</span>
+                    <p id="model-download-help" class="audit-line">The verified GGUF is added to shared storage.
+                        Assign it to an instance separately with Apply model.</p>
                 </div>
+                <p id="download-status" class="download-status" role="status" aria-live="polite">No download requested.
+                </p>
             </form>
             <form id="inference-instance-create-form" class="inference-instance-create">
-                <div>
+                <div class="inference-create-settings">
+                    <div id="new-inference-gpu-selection" class="gpu-selection">
+                        <label for="new-inference-gpu-toggle">Resources</label>
+                        <button id="new-inference-gpu-toggle" class="gpu-selection-toggle" type="button"
+                            aria-expanded="false" aria-controls="new-inference-gpu-panel" disabled>
+                            GPU availability is loading
+                        </button>
+                        <fieldset id="new-inference-gpu-panel" class="gpu-selection-panel" aria-label="Resources"
+                            hidden>
+                            <legend>Resources</legend>
+                            <div id="new-inference-gpu-options" class="gpu-selection-options"></div>
+                            <div class="gpu-cpu-option">
+                                <label for="new-inference-cpu-enabled">
+                                    <input id="new-inference-cpu-enabled" name="cpu_enabled" type="checkbox" disabled>
+                                    CPU
+                                </label>
+                            </div>
+                            <p class="audit-line">These are logical allocation units, not card identities. The
+                                number selected requests that many GPUs from allocatable capacity; Kubernetes chooses
+                                physical devices and may wait for capacity.</p>
+                        </fieldset>
+                    </div>
+                    <div>
+                        <div class="inference-field-label">
+                            <label for="new-inference-threads">CPU threads</label>
+                            <span class="field-tooltip-container">
+                                <button class="field-tooltip-trigger" type="button"
+                                    aria-label="CPU thread allocation details"
+                                    aria-describedby="new-inference-threads-help">?</button>
+                                <span id="new-inference-threads-help" class="field-tooltip" role="tooltip">Each
+                                    requested thread adds one CPU to the workload request. Kubernetes schedules
+                                    it when capacity is available.</span>
+                            </span>
+                        </div>
+                        <input id="new-inference-threads" name="threads" type="number" min="1" step="1" value="2"
+                            disabled aria-describedby="new-inference-threads-help">
+                    </div>
+                    <div id="new-inference-memory-field">
+                        <div class="inference-field-label">
+                            <label for="new-inference-memory-request">RAM (GiB)</label>
+                            <span class="field-tooltip-container">
+                                <button class="field-tooltip-trigger" type="button" aria-label="RAM allocation details"
+                                    aria-describedby="new-inference-memory-request-help">?</button>
+                                <span id="new-inference-memory-request-help" class="field-tooltip"
+                                    role="tooltip">CPU-enabled
+                                    workloads, including hybrid, use the requested RAM. GPU-only uses the profile
+                                    default of 56 GiB. The scheduler decides whether it fits; no memory limit is
+                                    set.</span>
+                            </span>
+                        </div>
+                        <input id="new-inference-memory-request" name="memory_request_gib" type="number" min="1"
+                            max="128" step="1" value="8" disabled aria-describedby="new-inference-memory-request-help">
+                    </div>
+                    <div>
+                        <label for="new-inference-model">Initial model</label>
+                        <select id="new-inference-model" name="model_filename" required disabled></select>
+                    </div>
+                    <div>
+                        <label for="new-inference-context-size">Context (tokens)</label>
+                        <input id="new-inference-context-size" name="context_size" type="number" min="512"
+                            max="2147483647" step="1" value="1024" required disabled>
+                    </div>
+                </div>
+                <div class="inference-create-identity">
                     <label for="new-inference-instance-id">Instance ID</label>
                     <input id="new-inference-instance-id" name="instance_id" type="text" required
-                        pattern="(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?" maxlength="62"
-                        autocomplete="off" placeholder="gpu-secondary" disabled>
+                        pattern="[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?" maxlength="63" autocomplete="off"
+                        placeholder="gpu-1-model-name" aria-describedby="new-inference-instance-id-help" disabled>
+                    <p id="new-inference-instance-id-help" class="audit-line">Suggested from the selected
+                        resources and model. You can edit it; the ID does not change compute allocation.</p>
+                    <button id="create-inference-instance" type="submit" aria-describedby="new-inference-create-status"
+                        disabled>Create</button>
                 </div>
-                <div>
-                    <label for="new-inference-model">Initial model</label>
-                    <select id="new-inference-model" name="model_filename" required disabled></select>
-                </div>
-                <div>
-                    <label for="new-inference-context-size">Context size (tokens)</label>
-                    <input id="new-inference-context-size" name="context_size" type="number" min="512" max="16384"
-                        step="1" value="1024" required disabled>
-                </div>
-                <div>
-                    <label for="new-inference-threads">CPU threads</label>
-                    <input id="new-inference-threads" name="threads" type="number" min="1" max="8" step="1" value="2"
-                        required disabled>
-                </div>
-                <button id="create-inference-instance" type="submit" disabled>Create inference workload</button>
-                <p class="audit-line">The ID prefix selects the GPU or CPU workload profile. CPU context is limited
-                    to 4096 tokens; provisioning and readiness are reported below.</p>
+                <p id="new-inference-create-status" class="audit-line" role="status" aria-live="polite">Loading
+                    inference permissions, model availability, and GPU capacity.</p>
+                <p id="inference-resource-availability" class="audit-line" role="status" aria-live="polite">Loading
+                    scheduler RAM and GPU resource availability. GPU VRAM availability is unavailable until
+                    eligible-node
+                    VRAM inventory is exposed.</p>
             </form>
-            <div id="inference-instance-list" class="inference-instance-list"></div>
             <template id="inference-instance-template">
                 <form class="inference-instance" data-instance="">
                     <div class="inference-instance-identity">
-                        <h3></h3>
+                        <div class="inference-instance-title-row">
+                            <h3></h3>
+                            <button class="delete-inference-instance" type="button" disabled>Delete workload</button>
+                        </div>
                         <p class="audit-line"></p>
                     </div>
                     <div class="inference-model-config">
@@ -100,35 +176,27 @@
                         <p class="model-selection-status audit-line" role="status" aria-live="polite"></p>
                         <p class="apply-model-help audit-line" role="status" aria-live="polite"></p>
                     </div>
-                    <div class="inference-instance-status">
-                        <p class="workload-status" role="status" aria-live="polite">Inference workload status
-                            unavailable.</p>
-                        <p class="rollout-status" role="status" aria-live="polite">Model rollout not requested.</p>
-                    </div>
-                    <div class="inference-instance-actions">
-                        <button class="delete-inference-instance" type="button" disabled>Delete workload</button>
+                    <div class="inference-context-config">
+                        <div class="inference-field-label">
+                            <label for="context-size">Draft context size (tokens)</label>
+                            <span class="field-tooltip-container">
+                                <button class="field-tooltip-trigger" type="button"
+                                    aria-label="Context size application details"
+                                    aria-describedby="context-size-help">?</button>
+                                <span id="context-size-help" class="field-tooltip" role="tooltip">Applying a changed
+                                    value saves it and restarts this instance's workload. It is active when the workload
+                                    is ready.</span>
+                            </span>
+                        </div>
+                        <div class="config-controls">
+                            <input id="context-size" class="instance-context-input" name="context_size" type="number"
+                                min="512" max="2147483647" step="1" required disabled>
+                            <button class="apply-context-size" type="button" disabled>Apply context</button>
+                        </div>
+                        <p class="context-size-status audit-line" role="status" aria-live="polite"></p>
                     </div>
                 </form>
             </template>
-            <h3>Inference metrics</h3>
-            <div class="table-wrap inference-metrics-wrap">
-                <table aria-label="Per-instance inference metrics">
-                    <thead>
-                        <tr>
-                            <th scope="col">Instance</th>
-                            <th scope="col">CPU / GPU</th>
-                            <th scope="col">RAM / VRAM</th>
-                            <th scope="col">Sampled</th>
-                        </tr>
-                    </thead>
-                    <tbody id="inference-metrics-body">
-                        <tr>
-                            <td colspan="4">Metrics unavailable.</td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-            <p id="inference-metrics-message" class="audit-line" role="status" aria-live="polite"></p>
         </section>
     </main>
     <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true" hidden></div>

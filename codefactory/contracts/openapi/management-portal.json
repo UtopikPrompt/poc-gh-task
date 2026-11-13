@@ -224,6 +224,81 @@
                 }
             }
         },
+        "/api/agent-roster": {
+            "get": {
+                "operationId": "getAgentRoster",
+                "description": "Returns the active role roster and only currently usable managed inference instances for role selection.",
+                "security": [
+                    {
+                        "portalSession": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Roster, selectable instances, and edit permission",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/PortalAgentRoster"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    },
+                    "503": {
+                        "$ref": "#/components/responses/Unavailable"
+                    }
+                }
+            },
+            "put": {
+                "operationId": "updateAgentRoster",
+                "description": "Owner-only same-origin update requiring an explicit managed inference instance for every workflow role. Assignments are revalidated against active, workload-ready, and model-ready instances before persistence.",
+                "security": [
+                    {
+                        "portalSession": []
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/AgentRosterUpdate"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Roster saved with an incremented revision",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/PortalAgentRoster"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    },
+                    "403": {
+                        "description": "Verified organization owner and same-origin request required"
+                    },
+                    "409": {
+                        "description": "Roster revision changed"
+                    },
+                    "422": {
+                        "description": "Profile or inference instance assignment is invalid or unavailable"
+                    },
+                    "503": {
+                        "$ref": "#/components/responses/Unavailable"
+                    }
+                }
+            }
+        },
         "/api/inference-instances": {
             "get": {
                 "operationId": "getInferenceInstances",
@@ -257,7 +332,7 @@
             },
             "post": {
                 "operationId": "createInferenceInstance",
-                "description": "Owner-only same-origin creation of a CPU or GPU inference workload. The ID prefix selects its profile, and the model must already be in shared storage. Provisioning and readiness are reported asynchronously.",
+                "description": "Owner-only same-origin creation of an inference workload with independently selected logical GPU quantity and CPU execution. RAM is configurable whenever CPU is enabled, including GPU/CPU hybrids; GPU-only workloads use the fixed 56 GiB profile request and ignore any supplied RAM override. RAM requests are validated as positive integer GiB values but are not preflighted against current availability; Kubernetes scheduling determines whether requested resources fit. GPU choices reflect allocatable capacity on supported Tesla P40 nodes, while Kubernetes selects physical devices. The model must already be in shared storage. Provisioning and readiness are reported asynchronously.",
                 "security": [
                     {
                         "portalSession": []
@@ -295,6 +370,38 @@
                     },
                     "422": {
                         "description": "Model is unavailable or instance configuration was rejected"
+                    },
+                    "503": {
+                        "$ref": "#/components/responses/Unavailable"
+                    }
+                }
+            }
+        },
+        "/api/inference-capabilities": {
+            "get": {
+                "operationId": "getInferenceCapabilities",
+                "description": "Owner-only allocatable GPU capacity and an informational snapshot of integer GiB memory currently available on k8s-node01, computed from allocatable memory minus scheduler-relevant Pod requests. The memory snapshot is not a request maximum or scheduling guarantee. Physical GPU identities are unavailable.",
+                "security": [
+                    {
+                        "portalSession": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Supported inference resource capacity",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/InferenceCapabilities"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    },
+                    "403": {
+                        "description": "Verified GitHub Organization Owner role required"
                     },
                     "503": {
                         "$ref": "#/components/responses/Unavailable"
@@ -345,7 +452,7 @@
                         "required": true,
                         "schema": {
                             "type": "string",
-                            "pattern": "^(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?$"
+                            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
                         }
                     }
                 ],
@@ -392,7 +499,7 @@
                         "required": true,
                         "schema": {
                             "type": "string",
-                            "pattern": "^(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?$"
+                            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
                         }
                     }
                 ],
@@ -416,6 +523,58 @@
                     },
                     "409": {
                         "description": "Instance has active work or is the last active configuration"
+                    },
+                    "503": {
+                        "$ref": "#/components/responses/Unavailable"
+                    }
+                }
+            }
+        },
+        "/api/inference-instances/{instance_id}/context": {
+            "put": {
+                "operationId": "updateInferenceInstanceContext",
+                "description": "Owner-only same-origin context-size update for one existing inference instance. The workload is restarted through the service reconciler.",
+                "parameters": [
+                    {
+                        "name": "instance_id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {
+                            "type": "string",
+                            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+                        }
+                    }
+                ],
+                "security": [
+                    {
+                        "portalSession": []
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/InferenceInstanceContextPayload"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Context size saved and workload restart queued"
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    },
+                    "403": {
+                        "description": "Verified organization owner and same-origin request required"
+                    },
+                    "409": {
+                        "description": "Model rollout active or workload not ready"
+                    },
+                    "422": {
+                        "description": "Context size was rejected"
                     },
                     "503": {
                         "$ref": "#/components/responses/Unavailable"
@@ -708,33 +867,86 @@
                 },
                 "additionalProperties": false
             },
+            "InferenceInstanceContextPayload": {
+                "type": "object",
+                "required": [
+                    "context_size"
+                ],
+                "properties": {
+                    "context_size": {
+                        "type": "integer",
+                        "minimum": 512,
+                        "maximum": 2147483647
+                    }
+                },
+                "additionalProperties": false
+            },
             "InferenceInstanceCreatePayload": {
                 "type": "object",
                 "required": [
                     "instance_id",
+                    "gpu_count",
+                    "cpu_enabled",
                     "model_filename",
-                    "context_size",
-                    "threads"
+                    "context_size"
                 ],
                 "properties": {
                     "instance_id": {
                         "type": "string",
-                        "pattern": "^(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?$"
+                        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+                    },
+                    "gpu_count": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 32,
+                        "description": "Logical GPU quantity allocated by Kubernetes; physical devices are scheduler-selected."
+                    },
+                    "cpu_enabled": {
+                        "type": "boolean",
+                        "description": "CPU execution may be combined with GPU allocation."
                     },
                     "model_filename": {
                         "$ref": "#/components/schemas/InferenceInstancePayload/properties/model_filename"
                     },
+                    "memory_request_gib": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 128,
+                        "description": "Required and configurable for every CPU-enabled workload, including GPU/CPU hybrids. GPU-only workloads use the fixed 56 GiB profile request and ignore this field. Positive integer GiB values from 1 to 128 are accepted; Kubernetes scheduling determines whether the request fits. No memory limit is set."
+                    },
                     "context_size": {
                         "type": "integer",
                         "minimum": 512,
-                        "maximum": 16384
+                        "maximum": 2147483647
                     },
                     "threads": {
-                        "type": "integer",
+                        "type": [
+                            "integer",
+                            "null"
+                        ],
                         "minimum": 1,
-                        "maximum": 8
+                        "description": "Required only when CPU execution is enabled. For CPU-only workloads, each thread requests one CPU; CPU-only requests have no configured maximum."
                     }
                 },
+                "allOf": [
+                    {
+                        "if": {
+                            "properties": {
+                                "cpu_enabled": {
+                                    "const": true
+                                }
+                            },
+                            "required": [
+                                "cpu_enabled"
+                            ]
+                        },
+                        "then": {
+                            "required": [
+                                "memory_request_gib"
+                            ]
+                        }
+                    }
+                ],
                 "additionalProperties": false
             },
             "ModelDownloadPayload": {
@@ -769,7 +981,10 @@
                         "type": "object",
                         "required": [
                             "instance_id",
+                            "gpu_count",
+                            "cpu_enabled",
                             "model_filename",
+                            "memory_request_gib",
                             "context_size",
                             "threads",
                             "rollout_status",
@@ -781,20 +996,35 @@
                         "properties": {
                             "instance_id": {
                                 "type": "string",
-                                "pattern": "^(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?$"
+                                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+                            },
+                            "gpu_count": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 32
+                            },
+                            "cpu_enabled": {
+                                "type": "boolean"
                             },
                             "model_filename": {
                                 "$ref": "#/components/schemas/InferenceInstancePayload/properties/model_filename"
                             },
+                            "memory_request_gib": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 128
+                            },
                             "context_size": {
                                 "type": "integer",
                                 "minimum": 512,
-                                "maximum": 16384
+                                "maximum": 2147483647
                             },
                             "threads": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "maximum": 8
+                                "type": [
+                                    "integer",
+                                    "null"
+                                ],
+                                "minimum": 1
                             },
                             "rollout_status": {
                                 "type": "string",
@@ -834,6 +1064,13 @@
                                 "type": [
                                     "string",
                                     "null"
+                                ],
+                                "enum": [
+                                    "Inference workload reconciliation failed; check the inference controller and retry.",
+                                    "Inference runtime could not allocate memory for this context. Reduce context size or provide more runtime memory, then recreate the instance.",
+                                    "Insufficient CPU is available on eligible nodes. Lower the CPU thread request and recreate the workload.",
+                                    "Insufficient memory is available on eligible nodes. Lower the RAM request and recreate the workload.",
+                                    null
                                 ],
                                 "maxLength": 200
                             }
@@ -876,6 +1113,26 @@
                     },
                     "can_edit": {
                         "type": "boolean"
+                    }
+                },
+                "additionalProperties": false
+            },
+            "InferenceCapabilities": {
+                "type": "object",
+                "required": [
+                    "gpu_count",
+                    "memory_request_max_gib"
+                ],
+                "properties": {
+                    "gpu_count": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 32
+                    },
+                    "memory_request_max_gib": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 128
                     }
                 },
                 "additionalProperties": false
@@ -997,7 +1254,7 @@
                             "properties": {
                                 "instance_id": {
                                     "type": "string",
-                                    "pattern": "^(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?$"
+                                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
                                 },
                                 "cpu_utilization_percent": {
                                     "$ref": "#/components/schemas/PortalMetricValue"
@@ -1093,6 +1350,186 @@
                     "can_edit": {
                         "type": "boolean",
                         "description": "True only for a session with a verified GitHub Organization Owner role."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "AgentProfile": {
+                "type": "object",
+                "required": [
+                    "agent_id",
+                    "name",
+                    "description",
+                    "model_profile",
+                    "tool_profile"
+                ],
+                "properties": {
+                    "agent_id": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+                    },
+                    "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100
+                    },
+                    "description": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 500
+                    },
+                    "prompt_content": {
+                        "type": "string",
+                        "maxLength": 4000,
+                        "default": ""
+                    },
+                    "model_profile": {
+                        "const": "local_llama_cpp"
+                    },
+                    "skill_ids": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "uniqueItems": true,
+                        "items": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+                        },
+                        "default": []
+                    },
+                    "tool_profile": {
+                        "enum": [
+                            "gather_context",
+                            "create_plan",
+                            "assess_risk",
+                            "prepare_changes",
+                            "repair_changes"
+                        ]
+                    }
+                },
+                "additionalProperties": false
+            },
+            "AgentRoster": {
+                "type": "object",
+                "required": [
+                    "agents",
+                    "assignments",
+                    "instance_assignments"
+                ],
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "$ref": "#/components/schemas/AgentProfile"
+                        }
+                    },
+                    "assignments": {
+                        "type": "object",
+                        "required": [
+                            "context",
+                            "planning",
+                            "risk",
+                            "implementation",
+                            "repair"
+                        ],
+                        "propertyNames": {
+                            "enum": [
+                                "context",
+                                "planning",
+                                "risk",
+                                "implementation",
+                                "repair"
+                            ]
+                        },
+                        "additionalProperties": {
+                            "type": "string"
+                        }
+                    },
+                    "instance_assignments": {
+                        "type": "object",
+                        "propertyNames": {
+                            "enum": [
+                                "context",
+                                "planning",
+                                "risk",
+                                "implementation",
+                                "repair"
+                            ]
+                        },
+                        "additionalProperties": {
+                            "type": "string",
+                            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+                        }
+                    }
+                },
+                "additionalProperties": false
+            },
+            "AgentRosterUpdate": {
+                "type": "object",
+                "required": [
+                    "roster",
+                    "expected_revision"
+                ],
+                "properties": {
+                    "roster": {
+                        "$ref": "#/components/schemas/AgentRoster"
+                    },
+                    "expected_revision": {
+                        "type": "integer",
+                        "minimum": 0
+                    }
+                },
+                "additionalProperties": false
+            },
+            "PortalAgentRoster": {
+                "type": "object",
+                "required": [
+                    "roster",
+                    "available_instances",
+                    "revision",
+                    "updated_at",
+                    "updated_by",
+                    "can_edit"
+                ],
+                "properties": {
+                    "roster": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/AgentRoster"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ]
+                    },
+                    "available_instances": {
+                        "type": "array",
+                        "uniqueItems": true,
+                        "items": {
+                            "type": "string",
+                            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+                        }
+                    },
+                    "revision": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "updated_at": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "format": "date-time"
+                    },
+                    "updated_by": {
+                        "type": [
+                            "string",
+                            "null"
+                        ]
+                    },
+                    "can_edit": {
+                        "type": "boolean"
                     }
                 },
                 "additionalProperties": false

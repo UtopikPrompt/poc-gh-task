@@ -31,15 +31,7 @@ data:
             regex: inference;llama-cpp-server-(cpu-)?[a-z0-9].+
           - source_labels: [pod]
             target_label: inference_instance
-            regex: llama-cpp-server-[a-z0-9]{9,10}-[a-z0-9]{5}
-            replacement: gpu
-          - source_labels: [pod]
-            target_label: inference_instance
-            regex: llama-cpp-server-cpu-.+
-            replacement: cpu
-          - source_labels: [pod]
-            target_label: inference_instance
-            regex: llama-cpp-server-(gpu-[a-z0-9]([a-z0-9-]{0,57}[a-z0-9])?|cpu-[a-z0-9]([a-z0-9-]{0,57}[a-z0-9])?)-[a-z0-9]{9,10}-[a-z0-9]{5}
+            regex: llama-cpp-server-([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)-[a-z0-9]{5,8}
             replacement: $1
       - job_name: inference-dcgm
         honor_labels: true
@@ -53,10 +45,10 @@ data:
             regex: DCGM_FI_DEV_GPU_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE
           - source_labels: [namespace, pod]
             action: keep
-            regex: inference;llama-cpp-server-([a-z0-9]{9,10}|gpu-[a-z0-9]([a-z0-9-]{0,57}[a-z0-9])?-[a-z0-9]{9,10})-[a-z0-9]{5}
+            regex: inference;llama-cpp-server-([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)-[a-z0-9]{5,8}
           - source_labels: [pod]
             target_label: inference_instance
-            regex: llama-cpp-server-(gpu-[a-z0-9]([a-z0-9-]{0,57}[a-z0-9])?)-[a-z0-9]{9,10}-[a-z0-9]{5}
+            regex: llama-cpp-server-([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)-[a-z0-9]{5,8}
             replacement: $1
   cpu-limit-rules.yaml: |
     groups:
@@ -131,7 +123,7 @@ spec:
       containers:
       - name: prometheus
         image: prom/prometheus:v3.5.0
-        imagePullPolicy: IfNotPresent
+        imagePullPolicy: Never
         args:
         - --config.file=/etc/prometheus/prometheus.yml
         - --storage.tsdb.path=/prometheus
@@ -189,6 +181,11 @@ spec:
       - name: config
         configMap:
           name: inference-prometheus-config
+          items:
+          - key: prometheus.yml
+            path: prometheus.yml
+          - key: cpu-limit-rules.yaml
+            path: rules/cpu-limit-rules.yaml
       - name: data
         emptyDir:
           sizeLimit: 2Gi

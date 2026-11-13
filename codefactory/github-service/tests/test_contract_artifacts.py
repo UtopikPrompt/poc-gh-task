@@ -140,6 +140,12 @@ def test_workflow_inspection_contract_is_authenticated_and_read_only():
     assert langgraph_contract["paths"]["/internal/management/agent-roster"]["put"][
         "responses"
     ]["409"]
+    assert (
+        "unavailable inference instance"
+        in langgraph_contract["paths"]["/internal/management/agent-roster"]["put"][
+            "responses"
+        ]["422"]["description"]
+    )
     roster_schema = langgraph_contract["components"]["schemas"]["AgentRoster"]
     Draft202012Validator.check_schema(roster_schema)
     assert roster_schema["properties"]["assignments"]["required"] == [
@@ -149,6 +155,10 @@ def test_workflow_inspection_contract_is_authenticated_and_read_only():
         "implementation",
         "repair",
     ]
+    assert "instance_assignments" in roster_schema["required"]
+    assert "required" not in roster_schema["properties"]["instance_assignments"]
+    roster_response = langgraph_contract["components"]["schemas"]["AgentRosterRecord"]
+    assert "available_instances" in roster_response["required"]
     assert langgraph_contract["paths"]["/internal/management/executions"]["get"][
         "security"
     ] == [{"bearerAuth": []}]
@@ -193,6 +203,12 @@ def test_workflow_inspection_contract_is_authenticated_and_read_only():
     config_schema = portal_contract["components"]["schemas"]["AgentConfig"]
     Draft202012Validator(config_schema).validate({"completion_timeout_seconds": 60})
     assert "/api/inference-instances" in portal_contract["paths"]
+    portal_roster = portal_contract["paths"]["/api/agent-roster"]
+    assert portal_roster["put"]["security"] == [{"portalSession": []}]
+    assert "422" in portal_roster["put"]["responses"]
+    portal_roster_schema = portal_contract["components"]["schemas"]["AgentRoster"]
+    Draft202012Validator.check_schema(portal_roster_schema)
+    assert "instance_assignments" in portal_roster_schema["required"]
 
 
 def test_inference_download_and_metrics_contracts_are_registered_and_safe():
@@ -285,7 +301,11 @@ def test_inference_download_and_metrics_contracts_are_registered_and_safe():
         "failed",
     ]
     assert "/api/inference-metrics" in portal_contract["paths"]
-    for schema_name in ("ModelDownloadRequest", "InferenceMetrics"):
+    for schema_name in (
+        "ModelDownloadRequest",
+        "InferenceMetrics",
+        "InferenceCapabilities",
+    ):
         Draft202012Validator.check_schema(
             langgraph_contract["components"]["schemas"][schema_name]
         )
@@ -305,16 +325,63 @@ def test_inference_instance_lifecycle_contracts_are_on_instance_paths():
     internal_item = langgraph_contract["paths"][
         "/internal/management/inference-instances/{instance_id}"
     ]
+    internal_context = langgraph_contract["paths"][
+        "/internal/management/inference-instances/{instance_id}/context"
+    ]["put"]
     portal_collection = portal_contract["paths"]["/api/inference-instances"]
     portal_item = portal_contract["paths"]["/api/inference-instances/{instance_id}"]
+    portal_context = portal_contract["paths"][
+        "/api/inference-instances/{instance_id}/context"
+    ]["put"]
 
     assert internal_collection["post"]["security"] == [{"bearerAuth": []}]
     assert internal_collection["post"]["responses"]["201"]
+    internal_capabilities = langgraph_contract["paths"][
+        "/internal/management/inference-capabilities"
+    ]["get"]
+    assert internal_capabilities["security"] == [{"bearerAuth": []}]
     assert internal_item["delete"]["security"] == [{"bearerAuth": []}]
+    assert internal_context["security"] == [{"bearerAuth": []}]
+    assert {"409", "422"} <= set(internal_context["responses"])
     assert portal_collection["post"]["security"] == [{"portalSession": []}]
     assert portal_item["delete"]["security"] == [{"portalSession": []}]
+    assert portal_context["security"] == [{"portalSession": []}]
+    assert {"403", "409", "422"} <= set(portal_context["responses"])
+    for contract, schema_name in (
+        (langgraph_contract, "InferenceInstanceContextUpdate"),
+        (portal_contract, "InferenceInstanceContextPayload"),
+    ):
+        context_schema = contract["components"]["schemas"][schema_name]
+        Draft202012Validator.check_schema(context_schema)
+        assert context_schema["properties"]["context_size"]["minimum"] == 512
+        assert context_schema["properties"]["context_size"]["maximum"] == 2147483647
+    portal_capabilities = portal_contract["paths"]["/api/inference-capabilities"]["get"]
+    assert portal_capabilities["security"] == [{"portalSession": []}]
     assert set(portal_contract["paths"]["/api/inference-models"]) == {"get"}
     assert "Deployment" in internal_collection["post"]["description"]
+    portal_schemas = portal_contract["components"]["schemas"]
+    portal_create = portal_schemas["InferenceInstanceCreatePayload"]
+    assert {"gpu_count", "cpu_enabled"} <= set(portal_create["required"])
+    assert "compute_type" not in portal_create["properties"]
+    assert "threads" not in portal_create["required"]
+    assert portal_create["properties"]["gpu_count"]["maximum"] == 32
+    assert portal_create["properties"]["instance_id"]["pattern"] == (
+        r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    )
+    assert (
+        "Kubernetes selects physical devices"
+        in portal_collection["post"]["description"]
+    )
+    langgraph_schemas = langgraph_contract["components"]["schemas"]
+    assert {"gpu_count", "cpu_enabled"} <= set(
+        langgraph_schemas["InferenceInstanceCreate"]["required"]
+    )
+    assert {"gpu_count", "cpu_enabled"} <= set(
+        langgraph_schemas["InferenceWorkloadEvent"]["required"]
+    )
+    assert (
+        "compute_type" not in langgraph_schemas["InferenceInstanceCreate"]["properties"]
+    )
 
 
 def _references(value):

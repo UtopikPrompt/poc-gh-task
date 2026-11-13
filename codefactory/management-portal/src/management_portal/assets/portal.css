@@ -107,30 +107,205 @@ label {
     gap: 10px;
 }
 
-.inference-instance-list {
-    display: flex;
-    flex-direction: column;
-}
-
 .inference-instance-create {
-    align-items: end;
     border-bottom: 1px solid var(--border-default);
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    padding: 18px 0;
+    display: grid;
+    gap: 8px;
+    padding: 12px 0;
 }
 
-.inference-instance-create>div {
+.inference-create-settings {
+    display: grid;
+    gap: 8px 12px;
+    grid-template-columns: minmax(220px, 1.55fr) minmax(96px, 0.7fr) minmax(150px, 1.1fr) minmax(240px, 1.8fr) minmax(120px, 0.8fr);
+}
+
+.inference-create-settings>div {
     display: flex;
-    flex: 1 1 240px;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     min-width: 0;
 }
 
+.inference-field-label {
+    align-items: center;
+    display: flex;
+    gap: 6px;
+    min-height: 21px;
+}
+
+.inference-field-label label {
+    margin: 0;
+}
+
+.field-tooltip-container {
+    display: inline-flex;
+    position: relative;
+}
+
+.field-tooltip-trigger {
+    align-items: center;
+    border-radius: 50%;
+    display: inline-flex;
+    font-size: 12px;
+    height: 18px;
+    justify-content: center;
+    line-height: 1;
+    min-height: 18px;
+    padding: 0;
+    width: 18px;
+}
+
+.field-tooltip {
+    background: var(--text-primary);
+    border-radius: 2px;
+    box-shadow: 0 3px 12px rgb(23 35 33 / 18%);
+    color: var(--surface-background);
+    font-size: 12px;
+    font-weight: 400;
+    left: 50%;
+    line-height: 1.45;
+    max-width: min(320px, calc(100vw - 32px));
+    opacity: 0;
+    padding: 9px 11px;
+    pointer-events: auto;
+    position: absolute;
+    top: calc(100% + 8px);
+    transform: translateX(-50%);
+    transition: opacity 120ms ease;
+    visibility: hidden;
+    width: max-content;
+    z-index: 6;
+}
+
+.field-tooltip-container:hover .field-tooltip,
+.field-tooltip-container:focus-within .field-tooltip {
+    opacity: 1;
+    visibility: visible;
+}
+
+.inference-create-settings label,
+.inference-create-identity label {
+    margin-bottom: 0;
+}
+
+.inference-create-settings input,
+.inference-create-settings select,
+.inference-create-settings .gpu-selection-toggle {
+    box-sizing: border-box;
+    height: 38px;
+}
+
+.inference-create-identity {
+    display: grid;
+    gap: 4px 12px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto auto;
+}
+
+.inference-create-identity label {
+    grid-column: 1;
+    grid-row: 1;
+}
+
+.inference-create-identity input {
+    grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
+}
+
+.inference-create-identity p {
+    grid-column: 1;
+    grid-row: 3;
+}
+
+.inference-create-identity button {
+    align-self: center;
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+}
+
+.gpu-selection {
+    position: relative;
+}
+
+.gpu-selection-toggle {
+    align-items: center;
+    display: flex;
+    justify-content: space-between;
+    max-width: 100%;
+    min-width: min(240px, 100%);
+    text-align: left;
+    width: 100%;
+}
+
+.gpu-selection-toggle::after {
+    border-bottom: 2px solid currentColor;
+    border-right: 2px solid currentColor;
+    content: "";
+    flex: 0 0 7px;
+    height: 7px;
+    margin: -4px 3px 0 14px;
+    transform: rotate(45deg);
+}
+
+.gpu-selection-toggle[aria-expanded="true"]::after {
+    margin-top: 4px;
+    transform: rotate(225deg);
+}
+
+.gpu-selection-panel {
+    background: var(--surface-background);
+    border: 1px solid var(--border-default);
+    box-shadow: 0 5px 16px rgb(23 35 33 / 14%);
+    box-sizing: border-box;
+    left: 0;
+    margin: 4px 0 0;
+    max-height: min(320px, 60vh);
+    max-width: calc(100vw - 48px);
+    min-width: min(300px, calc(100vw - 48px));
+    overflow: auto;
+    padding: 12px;
+    position: absolute;
+    top: 100%;
+    width: max-content;
+    z-index: 5;
+}
+
+.gpu-selection-panel[hidden] {
+    display: none;
+}
+
+.gpu-selection-options label,
+.gpu-cpu-option label {
+    align-items: center;
+    display: flex;
+    font-weight: 500;
+    gap: 8px;
+    margin: 0;
+    padding: 6px 0;
+}
+
+.gpu-selection-options input[type="checkbox"],
+.gpu-cpu-option input[type="checkbox"] {
+    flex: 0 0 auto;
+    margin: 0;
+    min-height: auto;
+    width: auto;
+}
+
+.gpu-cpu-option {
+    border-top: 1px solid var(--border-subtle);
+    margin-top: 6px;
+    padding-top: 6px;
+}
+
+.gpu-selection-panel .audit-line {
+    margin: 10px 0 0;
+}
+
 .inference-instance-create .audit-line {
-    flex-basis: 100%;
     margin: 0;
 }
 
@@ -143,21 +318,44 @@ label {
     margin-top: 0;
 }
 
+.model-catalog-status {
+    margin: 0 0 12px;
+}
+
 .shared-download-fields {
-    display: flex;
-    flex-direction: column;
+    align-items: end;
+    display: grid;
     gap: 12px;
-    max-width: 760px;
+    grid-template-columns: minmax(0, 2fr) minmax(160px, 1fr) auto;
+    grid-template-areas:
+        "url filename download"
+        "help . .";
 }
 
 .shared-download-fields>div {
     min-width: 0;
 }
 
-.shared-model-download .download-controls {
-    align-items: center;
-    flex-direction: row;
-    margin-top: 12px;
+.shared-download-url {
+    grid-area: url;
+}
+
+.shared-download-filename {
+    grid-area: filename;
+}
+
+.shared-download-fields #model-download-help {
+    grid-area: help;
+    margin: 0;
+}
+
+.shared-download-fields input {
+    width: 100%;
+}
+
+.shared-download-fields .download-model {
+    grid-area: download;
+    margin-bottom: 1px;
 }
 
 .inference-instance {
@@ -170,21 +368,55 @@ label {
 
 .inference-instance-identity,
 .inference-model-config,
-.inference-instance-status {
+.inference-context-config {
     min-width: 0;
 }
 
-.workload-status[data-state="error"] {
+.inference-instance-title-row {
+    align-items: flex-start;
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    min-width: 0;
+}
+
+.inference-instance-title-row h3 {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.inference-instance-title-row .delete-inference-instance {
+    flex: 0 0 auto;
+    margin-left: auto;
+}
+
+.inference-instance-toggle {
+    background: transparent;
+    border: 0;
+    color: var(--accent-strong);
+    min-height: 38px;
+    padding: 6px 0;
+    text-align: left;
+    text-decoration: underline;
+}
+
+.inference-instance-details>td {
+    padding: 0;
+}
+
+.workload-status[data-state="error"],
+.rollout-status[data-state="error"] {
     color: var(--error);
 }
 
-.workload-status[data-state="success"] {
+.workload-status[data-state="success"],
+.rollout-status[data-state="success"] {
     color: var(--success);
 }
 
-.inference-instance-actions {
-    display: flex;
-    justify-content: flex-start;
+.workload-status[data-state="loading"],
+.rollout-status[data-state="loading"] {
+    color: var(--warning);
 }
 
 .inference-instance-identity h3 {
@@ -204,9 +436,47 @@ label {
     flex-direction: column;
 }
 
+.inference-model-config .config-controls {
+    align-items: center;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    gap: 8px;
+}
+
+.inference-context-config .config-controls {
+    align-items: center;
+    flex-wrap: nowrap;
+}
+
+.context-size-status[data-state="error"] {
+    color: var(--error);
+}
+
+.context-size-status[data-state="success"] {
+    color: var(--success);
+}
+
+.context-size-status[data-state="loading"] {
+    color: var(--warning);
+}
+
 .instance-model-input {
+    flex: 1 1 0;
     max-width: 520px;
-    width: 100%;
+    min-width: 0;
+    width: auto;
+}
+
+.instance-context-input {
+    flex: 1 1 0;
+    max-width: 180px;
+    min-width: 0;
+    width: auto;
+}
+
+.inference-instance .config-controls button {
+    flex: 0 0 auto;
+    white-space: nowrap;
 }
 
 .model-selection-status[data-state="error"] {
@@ -221,10 +491,10 @@ label {
 }
 
 .download-status {
-    align-self: center;
     color: var(--text-muted);
     font-size: 13px;
     min-width: 0;
+    margin: 8px 0 0;
     overflow-wrap: anywhere;
 }
 
@@ -280,7 +550,25 @@ label {
 }
 
 .inference-metrics-wrap table {
-    min-width: 540px;
+    min-width: 760px;
+}
+
+.inference-metrics-wrap .inference-instance-details form {
+    padding-left: 12px;
+    padding-right: 12px;
+}
+
+.inference-status-cell {
+    min-width: 220px;
+    overflow-wrap: anywhere;
+}
+
+.inference-status-cell p {
+    margin: 0 0 6px;
+}
+
+.inference-status-cell p:last-child {
+    margin-bottom: 0;
 }
 
 .inference-instance .model-artifact-input {
@@ -620,6 +908,10 @@ li {
 }
 
 @media (max-width: 600px) {
+    .field-tooltip {
+        max-width: calc(100vw - 120px);
+    }
+
     main {
         padding: 22px 14px;
     }
@@ -638,12 +930,36 @@ li {
     }
 
     .shared-download-fields {
+        align-items: stretch;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-areas:
+            "url"
+            "help"
+            "filename"
+            "download";
+    }
+
+    .inference-create-settings {
         grid-template-columns: minmax(0, 1fr);
     }
 
-    .shared-model-download .download-controls {
-        align-items: flex-start;
-        flex-direction: column;
+    .inference-create-identity {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .inference-create-identity button {
+        grid-column: 1;
+        grid-row: 4;
+    }
+
+    .inference-create-identity button {
+        justify-self: end;
+    }
+}
+
+@media (min-width: 601px) and (max-width: 960px) {
+    .inference-create-settings {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 }
 

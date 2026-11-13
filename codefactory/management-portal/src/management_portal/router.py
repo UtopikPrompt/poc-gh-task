@@ -48,7 +48,7 @@ INFERENCE_HTML = (ASSETS_DIRECTORY / "inference.html").read_text(encoding="utf-8
 InferenceInstanceId = Annotated[
     str,
     StringConstraints(
-        pattern=r"^(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?$",
+        pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
     ),
 ]
 
@@ -78,17 +78,43 @@ class InferenceInstancePayload(BaseModel):
     )
 
 
+class InferenceInstanceContextPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    context_size: int = Field(strict=True, ge=512, le=2147483647)
+
+
 class InferenceInstanceCreatePayload(InferenceInstancePayload):
     instance_id: InferenceInstanceId
-    context_size: int = Field(strict=True, ge=512, le=16384)
-    threads: int = Field(strict=True, ge=1, le=8)
+    gpu_count: int = Field(strict=True, ge=0, le=32)
+    cpu_enabled: bool
+    memory_request_gib: int | None = Field(default=None, strict=True, ge=1, le=128)
+    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    threads: int | None = Field(default=None, strict=True, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_gpu_only_memory_override(cls, values):
+        if (
+            isinstance(values, dict)
+            and isinstance(values.get("gpu_count"), int)
+            and values["gpu_count"] > 0
+            and values.get("cpu_enabled") is False
+        ):
+            values = values.copy()
+            values.pop("memory_request_gib", None)
+        return values
 
     @model_validator(mode="after")
     def validate_profile_limits(self) -> "InferenceInstanceCreatePayload":
-        if self.instance_id.startswith("cpu") and self.context_size > 4096:
-            raise ValueError("context_size exceeds the CPU instance profile limit")
-        if self.instance_id.startswith("cpu") and self.threads > 4:
-            raise ValueError("threads exceeds the CPU instance profile limit")
+        if self.gpu_count == 0 and not self.cpu_enabled:
+            raise ValueError("at least one compute resource must be selected")
+        if self.cpu_enabled and self.memory_request_gib is None:
+            raise ValueError("RAM request is required when CPU is enabled")
+        if self.cpu_enabled != (self.threads is not None):
+            raise ValueError("CPU threads must be configured only when CPU is enabled")
+        if self.gpu_count > 0 and self.threads is not None and self.threads > 8:
+            raise ValueError("threads exceeds the combined GPU/CPU profile limit")
         return self
 
 
@@ -96,13 +122,16 @@ class InferenceInstanceConfigRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     instance_id: InferenceInstanceId
+    gpu_count: int = Field(strict=True, ge=0, le=32)
+    cpu_enabled: bool
     model_filename: str = Field(
         min_length=6,
         max_length=205,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf$",
     )
-    context_size: int = Field(strict=True, ge=512, le=16384)
-    threads: int = Field(strict=True, ge=1, le=8)
+    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    memory_request_gib: int = Field(strict=True, ge=1, le=128)
+    threads: int | None = Field(default=None, strict=True, ge=1)
     rollout_status: Literal[
         "not_requested",
         "pending",
@@ -130,14 +159,21 @@ class InferenceInstanceRecord(BaseModel):
 class InferenceInstancesResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    instances: list[InferenceInstanceRecord] = Field(min_length=1)
+    instances: list[InferenceInstanceRecord]
 
     @model_validator(mode="after")
-    def validate_instances(self) -> InferenceInstancesResponse:
+    def validate_instances(self) -> "InferenceInstancesResponse":
         instance_ids = [instance.config.instance_id for instance in self.instances]
         if len(set(instance_ids)) != len(instance_ids):
             raise ValueError("inference instance IDs must be unique")
         return self
+
+
+class InferenceCapabilitiesResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    gpu_count: int = Field(ge=0, le=32)
+    memory_request_max_gib: int = Field(ge=0, le=128)
 
 
 class AvailableModelFilenamesResponse(BaseModel):
@@ -240,6 +276,7 @@ class AgentRosterRecord(BaseModel):
 
     agents: list[AgentProfileRecord] = Field(min_length=1, max_length=20)
     assignments: dict[str, str]
+    instance_assignments: dict[str, InferenceInstanceId]
 
     @model_validator(mode="after")
     def validate_assignments(self) -> AgentRosterRecord:
@@ -252,6 +289,8 @@ class AgentRosterRecord(BaseModel):
         }
         if set(self.assignments) != set(role_tool_profiles):
             raise ValueError("assignments must include every supported workflow role")
+        if not set(self.instance_assignments).issubset(role_tool_profiles):
+            raise ValueError("instance_assignments contains an unsupported role")
         agents_by_id = {agent.agent_id: agent for agent in self.agents}
         if len(agents_by_id) != len(self.agents):
             raise ValueError("agent_id values must be unique")
@@ -275,6 +314,7 @@ class AgentRosterResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     roster: AgentRosterRecord | None
+    available_instances: list[InferenceInstanceId]
     revision: int = Field(ge=0)
     updated_at: str | None
     updated_by: str | None
@@ -756,6 +796,26 @@ def register_management_portal(app: FastAPI, settings: PortalSettings) -> None:
             "can_edit": True,
         }
 
+    @router.get("/api/inference-capabilities")
+    async def inference_capabilities(request: Request) -> dict[str, object]:
+        _dashboard_login(request, settings)
+        if not dashboard_session_is_owner(request, settings):
+            raise HTTPException(status_code=403, detail="organization owner required")
+        payload = await _langgraph_request(
+            request,
+            settings,
+            method="GET",
+            path="/internal/management/inference-capabilities",
+        )
+        try:
+            return InferenceCapabilitiesResponse.model_validate(payload).model_dump(
+                mode="json"
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="inference capabilities unavailable"
+            ) from error
+
     @router.post("/api/inference-instances")
     async def create_inference_instance(
         request: Request,
@@ -791,7 +851,7 @@ def register_management_portal(app: FastAPI, settings: PortalSettings) -> None:
             conflict_detail="inference instance already exists",
             unprocessable_detail="inference instance configuration was rejected",
             json_body={
-                **payload.model_dump(),
+                **payload.model_dump(exclude_none=True),
                 "created_by": login,
             },
         )
@@ -893,6 +953,34 @@ def register_management_portal(app: FastAPI, settings: PortalSettings) -> None:
                 status_code=503, detail="inference configuration unavailable"
             ) from error
 
+    @router.put("/api/inference-instances/{instance_id}/context")
+    async def update_inference_instance_context(
+        request: Request,
+        instance_id: InferenceInstanceId,
+        payload: InferenceInstanceContextPayload,
+    ) -> dict[str, object]:
+        login = _dashboard_login(request, settings)
+        if not dashboard_session_is_owner(request, settings):
+            raise HTTPException(status_code=403, detail="organization owner required")
+        _require_same_origin_https(request)
+        response = await _langgraph_request(
+            request,
+            settings,
+            method="PUT",
+            path=f"/internal/management/inference-instances/{instance_id}/context",
+            conflict_detail="inference model rollout or workload update is active",
+            unprocessable_detail="context size is invalid for this instance",
+            json_body={**payload.model_dump(), "updated_by": login},
+        )
+        try:
+            return InferenceInstanceRecord.model_validate(response).model_dump(
+                mode="json"
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="inference configuration unavailable"
+            ) from error
+
     @router.get("/api/agent-roster")
     async def agent_roster(request: Request) -> dict[str, object]:
         _dashboard_login(request, settings)
@@ -928,7 +1016,9 @@ def register_management_portal(app: FastAPI, settings: PortalSettings) -> None:
             method="PUT",
             path="/internal/management/agent-roster",
             conflict_detail="agent roster changed; reload before saving",
-            unprocessable_detail="agent roster was rejected by the workflow service",
+            unprocessable_detail=(
+                "roster validation failed; verify profile and instance assignments"
+            ),
             json_body={
                 "roster": payload.roster.model_dump(mode="json"),
                 "expected_revision": payload.expected_revision,
@@ -941,7 +1031,7 @@ def register_management_portal(app: FastAPI, settings: PortalSettings) -> None:
             raise HTTPException(
                 status_code=503, detail="workflow service unavailable"
             ) from error
-        return record.model_dump(mode="json")
+        return {**record.model_dump(mode="json"), "can_edit": True}
 
     @router.post("/api/inference-model-downloads")
     async def request_inference_model_download(

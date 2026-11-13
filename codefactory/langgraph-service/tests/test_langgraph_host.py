@@ -62,7 +62,31 @@ def _roster_payload():
             for role, tool in roles.items()
         ],
         "assignments": {role: role for role in roles},
+        "instance_assignments": {role: "cpu" for role in roles},
     }
+
+
+def test_execution_instance_resolver_rechecks_readiness_and_fails_closed():
+    class InferenceConfigStore:
+        usable_instances = {"cpu": 2}
+
+        def get_usable_instances(self):
+            return self.usable_instances
+
+    store = InferenceConfigStore()
+
+    assert host._resolve_inference_instance_url(store, "cpu") == (
+        "http://llama-cpp-server-cpu.inference.svc.cluster.local:8080"
+    )
+    store.usable_instances = {"gpu": 0}
+    assert host._resolve_inference_instance_url(store, "gpu") == (
+        "http://llama-cpp-server.inference.svc.cluster.local:8081"
+    )
+    store.usable_instances = {}
+    with pytest.raises(
+        ValueError, match="assigned inference instance 'cpu'.*unavailable"
+    ):
+        host._resolve_inference_instance_url(store, "cpu")
 
 
 def test_langgraph_host_requires_separate_database_and_service_contract(monkeypatch):
@@ -167,6 +191,141 @@ def test_langgraph_host_uses_bundled_operations_factory_by_default(monkeypatch):
     )
 
 
+def test_gpu_inventory_counts_allocatable_gpus_only_on_supported_nodes():
+    assert (
+        host._gpu_count_from_nodes(
+            {
+                "items": [
+                    {
+                        "metadata": {"labels": {"nvidia.com/gpu.product": "Tesla-P40"}},
+                        "status": {"allocatable": {"nvidia.com/gpu": "2"}},
+                    },
+                    {
+                        "metadata": {"labels": {"nvidia.com/gpu.product": "Other-GPU"}},
+                        "status": {"allocatable": {"nvidia.com/gpu": "8"}},
+                    },
+                ]
+            }
+        )
+        == 2
+    )
+
+    with pytest.raises(ValueError, match="node inventory is invalid"):
+        host._gpu_count_from_nodes({})
+
+
+def test_available_node_memory_uses_allocatable_minus_scheduled_pod_requests():
+    nodes = {
+        "items": [
+            {
+                "metadata": {"name": "k8s-node01"},
+                "status": {"allocatable": {"memory": "32Gi"}},
+            }
+        ]
+    }
+    pods = {
+        "items": [
+            {
+                "spec": {
+                    "nodeName": "k8s-node01",
+                    "containers": [{"resources": {"requests": {"memory": "4Gi"}}}],
+                },
+                "status": {"phase": "Running"},
+            },
+            {
+                "spec": {
+                    "nodeName": "k8s-node01",
+                    "containers": [{"resources": {"requests": {"memory": "2Gi"}}}],
+                },
+                "status": {"phase": "Pending"},
+            },
+            {
+                "spec": {
+                    "nodeName": "k8s-node01",
+                    "containers": [{"resources": {"requests": {"memory": "2Gi"}}}],
+                    "initContainers": [{"resources": {"requests": {"memory": "5Gi"}}}],
+                    "overhead": {"memory": "1Gi"},
+                },
+                "status": {"phase": "Running"},
+            },
+            {
+                "spec": {
+                    "nodeName": "another-node",
+                    "containers": [{"resources": {"requests": {"memory": "16Gi"}}}],
+                },
+                "status": {"phase": "Running"},
+            },
+            {
+                "spec": {
+                    "nodeName": "k8s-node01",
+                    "containers": [{"resources": {"requests": {"memory": "16Gi"}}}],
+                },
+                "status": {"phase": "Succeeded"},
+            },
+            {
+                "spec": {
+                    "containers": [{"resources": {"requests": {"memory": "16Gi"}}}],
+                },
+                "status": {"phase": "Pending"},
+            },
+        ]
+    }
+
+    assert host._available_memory_request_max_gib(nodes, pods) == 20
+
+
+def test_inference_instance_api_model_accepts_large_gpu_context():
+    instance = host.InferenceInstanceCreate(
+        instance_id="gpu-large-context",
+        gpu_count=2,
+        cpu_enabled=False,
+        model_filename="approved.gguf",
+        memory_request_gib=8,
+        context_size=65536,
+        created_by="owner",
+    )
+
+    assert instance.context_size == 65536
+
+    cpu_instance = host.InferenceInstanceCreate(
+        instance_id="cpu-large-context",
+        gpu_count=0,
+        cpu_enabled=True,
+        model_filename="approved.gguf",
+        memory_request_gib=8,
+        context_size=65536,
+        threads=16,
+        created_by="owner",
+    )
+    assert cpu_instance.context_size == 65536
+    assert cpu_instance.threads == 16
+
+
+def test_inference_capabilities_are_internal_and_fail_closed(monkeypatch):
+    _configure(monkeypatch, "unused_worker_module")
+    monkeypatch.delenv("WORKFLOW_OPERATIONS_MODULE")
+    app = host.create_app()
+    app.state.gpu_inventory_reader = lambda: 2
+    app.state.memory_request_max_reader = lambda: 16
+
+    @asynccontextmanager
+    async def no_lifespan(_app):
+        yield
+
+    app.router.lifespan_context = no_lifespan
+    with TestClient(app) as client:
+        assert (
+            client.get("/internal/management/inference-capabilities").status_code == 401
+        )
+        response = client.get(
+            "/internal/management/inference-capabilities",
+            headers={"Authorization": "Bearer service-token"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"gpu_count": 2, "memory_request_max_gib": 16}
+
+
 def test_langgraph_readiness_keeps_management_api_available_without_local_model(
     monkeypatch,
 ):
@@ -242,7 +401,10 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             "gpu": InferenceInstanceSnapshot(
                 InferenceInstanceConfig(
                     instance_id="gpu",
+                    gpu_count=2,
+                    cpu_enabled=True,
                     model_filename="qwen2.5-32b-instruct-q4_k_m.gguf",
+                    threads=2,
                     rollout_status="failed",
                     rollout_error="credential-marker",
                 ),
@@ -253,7 +415,11 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             "cpu": InferenceInstanceSnapshot(
                 InferenceInstanceConfig(
                     instance_id="cpu",
+                    gpu_count=0,
+                    cpu_enabled=True,
                     model_filename="qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                    threads=2,
+                    rollout_status="ready",
                 ),
                 0,
                 None,
@@ -266,6 +432,9 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
 
         def get_all(self):
             return self.current
+
+        def get_usable_instance_ids(self):
+            return ("cpu",)
 
         def create(self, config, *, created_by):
             if config.instance_id in self.current:
@@ -289,38 +458,75 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
                 raise ValueError("inference model rollout is active")
             del self.current[instance_id]
 
-        def update(self, config, *, updated_by):
-            previous = self.current[config.instance_id]
+        def update(self, instance_id, model_filename, *, updated_by):
+            previous = self.current[instance_id]
             config = InferenceInstanceConfig(
-                instance_id=config.instance_id,
-                model_filename=config.model_filename,
+                instance_id=instance_id,
+                gpu_count=previous.config.gpu_count,
+                cpu_enabled=previous.config.cpu_enabled,
+                model_filename=model_filename,
+                threads=previous.config.threads,
                 rollout_status="pending",
             )
-            self.current[config.instance_id] = InferenceInstanceSnapshot(
+            self.current[instance_id] = InferenceInstanceSnapshot(
                 config,
                 previous.version + 1,
                 datetime.now(timezone.utc),
                 updated_by,
             )
-            return self.current[config.instance_id]
+            return self.current[instance_id]
+
+        def update_context_size(self, instance_id, context_size, *, updated_by):
+            previous = self.current[instance_id]
+            if previous.config.rollout_status in {"pending", "rolling_out"}:
+                raise ValueError("inference model rollout is active")
+            if previous.config.workload_status != "ready":
+                raise ValueError("inference workload is not ready")
+            try:
+                config = InferenceInstanceConfig(
+                    instance_id=instance_id,
+                    gpu_count=previous.config.gpu_count,
+                    cpu_enabled=previous.config.cpu_enabled,
+                    model_filename=previous.config.model_filename,
+                    context_size=context_size,
+                    threads=previous.config.threads,
+                    workload_status="provisioning",
+                )
+            except ValueError as error:
+                raise ValueError(
+                    "context_size is invalid for the instance resource profile"
+                ) from error
+            self.current[instance_id] = InferenceInstanceSnapshot(
+                config,
+                previous.version + 1,
+                datetime.now(timezone.utc),
+                updated_by,
+            )
+            return self.current[instance_id]
 
         def claim_workload(self, *, lease_seconds):
             assert lease_seconds == 120
             return SimpleNamespace(
                 event_id=UUID("00000000-0000-0000-0000-000000000004"),
                 instance_id="gpu",
+                gpu_count=2,
+                cpu_enabled=True,
                 operation="ensure",
                 model_filename="model.gguf",
+                memory_request_gib=8,
                 context_size=8192,
                 threads=3,
                 lease_token=UUID("00000000-0000-0000-0000-000000000005"),
                 attempts=1,
             )
 
-        def acknowledge_workload(self, event_id, lease_token, *, succeeded):
+        def acknowledge_workload(
+            self, event_id, lease_token, *, succeeded, failure_reason=None
+        ):
             assert event_id == UUID("00000000-0000-0000-0000-000000000004")
             assert lease_token == UUID("00000000-0000-0000-0000-000000000005")
             assert succeeded is True
+            assert failure_reason is None
             return "succeeded"
 
     class ModelDownloadStore:
@@ -386,6 +592,12 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
     monkeypatch.setattr(host, "PostgresAgentRosterStore", RosterStore)
     monkeypatch.delenv("PROMETHEUS_URL", raising=False)
     app = host.create_app()
+    app.state.gpu_inventory_reader = lambda: 2
+    memory_capacity = {"value": 16}
+    memory_reads = []
+    app.state.memory_request_max_reader = lambda: (
+        memory_reads.append(memory_capacity["value"]) or memory_capacity["value"]
+    )
     artifact_requests = []
 
     def artifact_response(request):
@@ -443,24 +655,85 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             initial_instances = client.get(
                 "/internal/management/inference-instances", headers=headers
             )
+            initial_capabilities = client.get(
+                "/internal/management/inference-capabilities", headers=headers
+            )
+            memory_capacity["value"] = 8
             unauthenticated_instance_create = client.post(
                 "/internal/management/inference-instances",
                 json={
                     "instance_id": "gpu-extra",
+                    "gpu_count": 2,
+                    "cpu_enabled": True,
                     "model_filename": "model.gguf",
+                    "memory_request_gib": 999,
                     "context_size": 8192,
                     "threads": 3,
                     "created_by": "owner-login",
                 },
+            )
+            unauthenticated_context_update = client.put(
+                "/internal/management/inference-instances/cpu/context",
+                json={"context_size": 2048, "updated_by": "owner-login"},
+            )
+            invalid_cpu_context = client.put(
+                "/internal/management/inference-instances/cpu/context",
+                headers=headers,
+                json={"context_size": 2147483648, "updated_by": "owner-login"},
+            )
+            non_integer_context = client.put(
+                "/internal/management/inference-instances/cpu/context",
+                headers=headers,
+                json={"context_size": 2048.5, "updated_by": "owner-login"},
+            )
+            updated_context = client.put(
+                "/internal/management/inference-instances/cpu/context",
+                headers=headers,
+                json={"context_size": 65536, "updated_by": "owner-login"},
+            )
+            context_while_reconciling = client.put(
+                "/internal/management/inference-instances/cpu/context",
+                headers=headers,
+                json={"context_size": 3072, "updated_by": "owner-login"},
             )
             created_instance = client.post(
                 "/internal/management/inference-instances",
                 headers=headers,
                 json={
                     "instance_id": "gpu-extra",
+                    "gpu_count": 2,
+                    "cpu_enabled": True,
                     "model_filename": "model.gguf",
+                    "memory_request_gib": 12,
                     "context_size": 8192,
                     "threads": 3,
+                    "created_by": "owner-login",
+                },
+            )
+            oversized_gpu_request = client.post(
+                "/internal/management/inference-instances",
+                headers=headers,
+                json={
+                    "instance_id": "gpu-oversized",
+                    "gpu_count": 3,
+                    "cpu_enabled": False,
+                    "model_filename": "model.gguf",
+                    "memory_request_gib": 8,
+                    "context_size": 8192,
+                    "created_by": "owner-login",
+                },
+            )
+            oversized_memory_request = client.post(
+                "/internal/management/inference-instances",
+                headers=headers,
+                json={
+                    "instance_id": "gpu-memory-oversized",
+                    "gpu_count": 0,
+                    "cpu_enabled": True,
+                    "model_filename": "model.gguf",
+                    "memory_request_gib": 9,
+                    "context_size": 2048,
+                    "threads": 2,
                     "created_by": "owner-login",
                 },
             )
@@ -574,6 +847,17 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             initial_roster = client.get(
                 "/internal/management/agent-roster", headers=headers
             )
+            unavailable_roster_payload = _roster_payload()
+            unavailable_roster_payload["instance_assignments"]["repair"] = "missing"
+            unavailable_roster = client.put(
+                "/internal/management/agent-roster",
+                headers=headers,
+                json={
+                    "roster": unavailable_roster_payload,
+                    "expected_revision": 0,
+                    "updated_by": "owner-login",
+                },
+            )
             updated_roster = client.put(
                 "/internal/management/agent-roster",
                 headers=headers,
@@ -630,9 +914,22 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
     assert updated.json()["version"] == 1
     assert updated.json()["updated_by"] == "owner-login"
     assert initial_instances.status_code == updated_instance.status_code == 200
+    assert initial_capabilities.json()["memory_request_max_gib"] == 16
     assert unauthenticated_instance_create.status_code == 401
+    assert unauthenticated_context_update.status_code == 401
+    assert invalid_cpu_context.status_code == 422
+    assert non_integer_context.status_code == 422
+    assert updated_context.status_code == 200
+    assert updated_context.json()["config"]["context_size"] == 65536
+    assert updated_context.json()["config"]["workload_status"] == "provisioning"
+    assert context_while_reconciling.status_code == 409
     assert created_instance.status_code == 201
+    assert oversized_gpu_request.status_code == 422
+    assert oversized_memory_request.status_code == 201
     assert created_instance.json()["config"]["instance_id"] == "gpu-extra"
+    assert created_instance.json()["config"]["memory_request_gib"] == 12
+    assert oversized_memory_request.json()["config"]["memory_request_gib"] == 9
+    assert memory_reads == [16]
     assert deleted_instance.status_code == 200
     assert deleted_instance.json() == {
         "deletion_queued": True,
@@ -692,6 +989,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
     assert [item["instance_id"] for item in metrics.json()["instances"]] == [
         "gpu",
         "cpu",
+        "gpu-memory-oversized",
     ]
     assert all(
         item["cpu_utilization_percent"]["status"] == "unavailable"
@@ -712,12 +1010,18 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
     assert initial_roster.status_code == 200
     assert initial_roster.json() == {
         "roster": None,
+        "available_instances": ["cpu"],
         "revision": 0,
         "updated_at": None,
         "updated_by": None,
     }
+    assert unavailable_roster.status_code == 422
+    assert unavailable_roster.json()["detail"] == (
+        "an assigned inference instance is missing or unavailable"
+    )
     assert updated_roster.status_code == 200
     assert updated_roster.json()["revision"] == 1
+    assert updated_roster.json()["available_instances"] == ["cpu"]
     assert invalid_roster.status_code == 422
     assert stale_roster.status_code == 409
     assert listing.status_code == detail.status_code == 200

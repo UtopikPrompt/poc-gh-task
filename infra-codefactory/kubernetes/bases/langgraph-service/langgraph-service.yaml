@@ -16,6 +16,7 @@ spec:
         app.kubernetes.io/name: langgraph-service
         app.kubernetes.io/part-of: codefactory
     spec:
+      serviceAccountName: langgraph-gpu-inventory-reader
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -101,6 +102,9 @@ spec:
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+        - name: kubernetes-api-credentials
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
         startupProbe:
           httpGet:
             path: /healthz
@@ -139,6 +143,17 @@ spec:
       - name: tmp
         emptyDir:
           sizeLimit: 64Mi
+      - name: kubernetes-api-credentials
+        projected:
+          sources:
+          - serviceAccountToken:
+              expirationSeconds: 3600
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+              - key: ca.crt
+                path: ca.crt
 ---
 apiVersion: v1
 kind: Service

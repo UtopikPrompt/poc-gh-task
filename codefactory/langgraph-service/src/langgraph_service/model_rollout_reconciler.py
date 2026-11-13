@@ -9,13 +9,19 @@ import re
 import time
 from copy import deepcopy
 from typing import Callable
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
 from pydantic import TypeAdapter
 import yaml
 
-from langgraph_service.inference_config import InferenceInstance, InferenceInstanceConfig
+from langgraph_service.inference_config import (
+    GPU_MEMORY_REQUEST_GIB,
+    InferenceInstance,
+    InferenceInstanceConfig,
+    inference_service_name,
+)
 from langgraph_service.model_download import validate_model_filename
 
 NAMESPACE = "inference"
@@ -25,14 +31,32 @@ OWNED_LABEL = "codefactory.io/managed-inference-workload"
 TEMPLATE_DIRECTORY = Path("/etc/inference-workload-templates")
 SERVICE_ACCOUNT_DIRECTORY = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 IDEMPOTENCY_KEY = re.compile(
-    r"(?:gpu|cpu)(?:-[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)?:[1-9][0-9]*:[0-9a-f-]{36}\Z"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?:[1-9][0-9]*:[0-9a-f-]{36}\Z"
 )
 INFERENCE_INSTANCE_ADAPTER = TypeAdapter(InferenceInstance)
 LOGGER = logging.getLogger(__name__)
+RUNTIME_MEMORY_FAILURE = re.compile(
+    r"out of memory|failed to allocate|allocation failed|not enough memory|"
+    r"insufficient memory|cannot allocate memory|cuda.{0,50}(?:memory|allocat)|"
+    r"allocat.{0,50}(?:failed|error|memory)",
+    re.IGNORECASE,
+)
 
 
 class ReconcileError(Exception):
     """A rollout error that is safe to handle without exposing request details."""
+
+
+class InferenceContextMemoryError(ReconcileError):
+    """The inference Pod reported a concrete runtime memory allocation failure."""
+
+
+class InferenceInsufficientCPUError(ReconcileError):
+    """The scheduler could not place the inference Pod due to CPU availability."""
+
+
+class InferenceInsufficientMemoryError(ReconcileError):
+    """The scheduler could not place the inference Pod due to memory availability."""
 
 
 def _required_environment(name: str) -> str:
@@ -113,12 +137,50 @@ def _set_integer_argument(args: list[str], option: str, value: int) -> list[str]
     return result
 
 
+def _set_gpu_arguments(args: list[str], gpu_count: int) -> list[str]:
+    device_indexes = [index for index, item in enumerate(args) if item == "--device"]
+    split_indexes = [
+        index for index, item in enumerate(args) if item == "--tensor-split"
+    ]
+    if (
+        len(device_indexes) != 1
+        or device_indexes[0] + 1 == len(args)
+        or len(split_indexes) > 1
+        or any(index + 1 == len(args) for index in split_indexes)
+    ):
+        raise ReconcileError("deployment GPU arguments are invalid")
+    if not 1 <= gpu_count <= 32:
+        raise ReconcileError("deployment GPU allocation is invalid")
+    result = list(args)
+    result[device_indexes[0] + 1] = ",".join(
+        f"CUDA{index}" for index in range(gpu_count)
+    )
+    if gpu_count == 1 and split_indexes:
+        split_index = split_indexes[0]
+        del result[split_index : split_index + 2]
+    elif gpu_count > 1:
+        split = ",".join("1" for _ in range(gpu_count))
+        if split_indexes:
+            result[split_indexes[0] + 1] = split
+        else:
+            result.extend(("--tensor-split", split))
+    return result
+
+
+def _set_thread_argument(args: list[str], threads: int | None) -> list[str]:
+    indexes = [index for index, item in enumerate(args) if item == "--threads"]
+    if len(indexes) > 1 or any(index + 1 == len(args) for index in indexes):
+        raise ReconcileError("deployment thread arguments are invalid")
+    result = list(args)
+    if threads is None:
+        if indexes:
+            del result[indexes[0] : indexes[0] + 2]
+        return result
+    return _set_integer_argument(result, "--threads", threads)
+
+
 def _deployment_name(instance_id: str) -> str:
-    if instance_id == "gpu":
-        return "llama-cpp-server"
-    if instance_id == "cpu":
-        return "llama-cpp-server-cpu"
-    return f"llama-cpp-server-{instance_id}"
+    return inference_service_name(instance_id)
 
 
 class ModelRolloutReconciler:
@@ -211,42 +273,68 @@ class ModelRolloutReconciler:
             instance_id = INFERENCE_INSTANCE_ADAPTER.validate_python(
                 event["instance_id"]
             )
+            gpu_count = event["gpu_count"]
+            cpu_enabled = event["cpu_enabled"]
             operation = event["operation"]
             filename = validate_model_filename(event["model_filename"])
             if operation not in {"ensure", "delete"}:
                 raise ValueError("invalid workload operation")
             config = InferenceInstanceConfig(
                 instance_id=instance_id,
+                gpu_count=gpu_count,
+                cpu_enabled=cpu_enabled,
                 model_filename=filename,
+                memory_request_gib=event["memory_request_gib"],
                 context_size=event["context_size"],
                 threads=event["threads"],
             )
         except (KeyError, TypeError, ValueError):
-            LOGGER.warning("workload event has invalid identifiers")
+            LOGGER.warning("workload event failed validation")
             return None
 
         succeeded = True
+        failure_reason = None
         try:
             if operation == "ensure":
                 self._ensure_workload(
                     instance_id,
                     filename,
+                    config.gpu_count,
+                    config.cpu_enabled,
+                    config.memory_request_gib,
                     config.context_size,
                     config.threads,
                 )
             else:
                 self._delete_workload(instance_id)
+        except InferenceContextMemoryError:
+            succeeded = False
+            failure_reason = "context_memory"
+            LOGGER.warning(
+                "inference runtime could not allocate memory for its context"
+            )
+        except InferenceInsufficientCPUError:
+            succeeded = False
+            failure_reason = "insufficient_cpu"
+            LOGGER.warning("inference workload could not be scheduled for CPU")
+        except InferenceInsufficientMemoryError:
+            succeeded = False
+            failure_reason = "insufficient_memory"
+            LOGGER.warning("inference workload could not be scheduled for memory")
         except Exception:
             succeeded = False
             LOGGER.warning("inference workload could not be reconciled")
 
         try:
+            acknowledgment = {
+                "lease_token": lease_token,
+                "outcome": "succeeded" if succeeded else "failed",
+            }
+            if failure_reason is not None:
+                acknowledgment["failure_reason"] = failure_reason
             response = self._service.post(
                 f"/internal/reconciler/inference-workloads/{event_id}/ack",
-                json={
-                    "lease_token": lease_token,
-                    "outcome": "succeeded" if succeeded else "failed",
-                },
+                json=acknowledgment,
             )
             response.raise_for_status()
             body = response.json()
@@ -264,10 +352,17 @@ class ModelRolloutReconciler:
         return f"{base}/{name}" if name is not None else base
 
     def _load_template(
-        self, instance_id: str, filename: str, context_size: int, threads: int
+        self,
+        instance_id: str,
+        filename: str,
+        gpu_count: int,
+        cpu_enabled: bool,
+        memory_request_gib: int,
+        context_size: int,
+        threads: int | None,
     ) -> dict[str, object]:
-        profile = "gpu" if instance_id.startswith("gpu") else "cpu"
-        path = self._template_directory / f"{profile}-deployment.yaml"
+        workload_profile = "gpu" if gpu_count else "cpu"
+        path = self._template_directory / f"{workload_profile}-deployment.yaml"
         try:
             template = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError) as error:
@@ -312,7 +407,36 @@ class ModelRolloutReconciler:
             raise ReconcileError("inference container is unavailable")
         args = _model_args(matches[0].get("args"), f"{MODEL_PATH_PREFIX}{filename}")
         args = _set_integer_argument(args, "--ctx-size", context_size)
-        matches[0]["args"] = _set_integer_argument(args, "--threads", threads)
+        args = _set_thread_argument(args, threads if cpu_enabled else None)
+        container = matches[0]
+        resources = container.setdefault("resources", {})
+        requests = resources.setdefault("requests", {})
+        limits = resources.setdefault("limits", {})
+        effective_memory_request_gib = (
+            GPU_MEMORY_REQUEST_GIB
+            if gpu_count > 0 and not cpu_enabled
+            else memory_request_gib
+        )
+        requests["memory"] = f"{effective_memory_request_gib}Gi"
+        limits.pop("memory", None)
+        if workload_profile == "gpu":
+            args = _set_gpu_arguments(args, gpu_count)
+            pod_spec = deployment["spec"]["template"]["spec"]
+            pod_spec.setdefault("nodeSelector", {})["nvidia.com/gpu.product"] = (
+                "Tesla-P40"
+            )
+            for resource_class in ("requests", "limits"):
+                resources.setdefault(resource_class, {})["nvidia.com/gpu"] = str(
+                    gpu_count
+                )
+        else:
+            if threads is None:
+                raise ReconcileError("CPU thread request is unavailable")
+            requests["cpu"] = str(threads)
+            limits.pop("cpu", None)
+            for resource_class in ("requests", "limits"):
+                resources.setdefault(resource_class, {}).pop("nvidia.com/gpu", None)
+        container["args"] = args
         return deployment
 
     def _get_resource(self, url: str) -> dict[str, object] | None:
@@ -405,9 +529,24 @@ class ModelRolloutReconciler:
             raise ReconcileError("inference resource is not controller-owned")
 
     def _ensure_workload(
-        self, instance_id: str, filename: str, context_size: int, threads: int
+        self,
+        instance_id: str,
+        filename: str,
+        gpu_count: int,
+        cpu_enabled: bool,
+        memory_request_gib: int,
+        context_size: int,
+        threads: int | None,
     ) -> None:
-        deployment = self._load_template(instance_id, filename, context_size, threads)
+        deployment = self._load_template(
+            instance_id,
+            filename,
+            gpu_count,
+            cpu_enabled,
+            memory_request_gib,
+            context_size,
+            threads,
+        )
         name = _deployment_name(instance_id)
         url = self._resource_url("apps", "deployments", name)
         existing = self._get_resource(url)
@@ -438,9 +577,17 @@ class ModelRolloutReconciler:
             if isinstance(item, dict) and item.get("name") == CONTAINER_NAME
         ]
         desired_args = template["spec"]["containers"][0]["args"]
+        desired_resources = template["spec"]["containers"][0].get("resources", {})
         current_args = (
             current_matches[0].get("args") if len(current_matches) == 1 else None
         )
+        current_resources = (
+            current_matches[0].get("resources", {})
+            if len(current_matches) == 1
+            else None
+        )
+        desired_node_selector = template["spec"].get("nodeSelector", {})
+        current_node_selector = current_spec.get("nodeSelector", {})
         current_labels = existing.get("metadata", {}).get("labels", {})
         current_pod_labels = current_template.get("metadata", {}).get("labels", {})
         desired_labels = deployment["metadata"]["labels"]
@@ -459,13 +606,25 @@ class ModelRolloutReconciler:
                 "template": {
                     "metadata": {"labels": desired_pod_labels},
                     "spec": {
-                        "containers": [{"name": CONTAINER_NAME, "args": desired_args}]
+                        "nodeSelector": desired_node_selector,
+                        "containers": [
+                            {
+                                "name": CONTAINER_NAME,
+                                "args": desired_args,
+                                "resources": desired_resources,
+                            }
+                        ],
                     },
                 }
             },
         }
         target_generation = generation
-        if current_args != desired_args or ownership_needs_patch:
+        if (
+            current_args != desired_args
+            or current_resources != desired_resources
+            or current_node_selector != desired_node_selector
+            or ownership_needs_patch
+        ):
             response = self._kubernetes.patch(
                 url,
                 json=patch,
@@ -495,10 +654,202 @@ class ModelRolloutReconciler:
                 and available >= replicas
             ):
                 return
+            if self._has_runtime_memory_failure(instance_id):
+                raise InferenceContextMemoryError(
+                    "inference runtime memory allocation failed"
+                )
+            if self._has_insufficient_cpu_failure(instance_id):
+                raise InferenceInsufficientCPUError(
+                    "inference Pod could not be scheduled for CPU"
+                )
+            if self._has_insufficient_memory_failure(instance_id):
+                raise InferenceInsufficientMemoryError(
+                    "inference Pod could not be scheduled for memory"
+                )
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 raise ReconcileError("inference Deployment did not become ready")
             self._sleep(min(self._poll_seconds, remaining))
+
+    def _has_insufficient_cpu_failure(self, instance_id: str) -> bool:
+        try:
+            response = self._kubernetes.get(
+                self._resource_url("", "pods"),
+                params={
+                    "labelSelector": f"codefactory.io/inference-instance={instance_id}"
+                },
+            )
+            response.raise_for_status()
+            body = response.json()
+        except Exception:
+            return False
+        pods = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(pods, list):
+            return False
+        for pod in pods:
+            if not isinstance(pod, dict):
+                continue
+            metadata = pod.get("metadata")
+            labels = metadata.get("labels") if isinstance(metadata, dict) else None
+            if (
+                not isinstance(labels, dict)
+                or labels.get("codefactory.io/inference-instance") != instance_id
+            ):
+                continue
+            status = pod.get("status")
+            conditions = status.get("conditions") if isinstance(status, dict) else None
+            if not isinstance(conditions, list):
+                continue
+            for condition in conditions:
+                if (
+                    isinstance(condition, dict)
+                    and condition.get("type") == "PodScheduled"
+                    and condition.get("status") == "False"
+                    and condition.get("reason") == "Unschedulable"
+                    and isinstance(condition.get("message"), str)
+                    and re.search(
+                        r"\binsufficient cpu\b", condition["message"], re.IGNORECASE
+                    )
+                ):
+                    return True
+        return False
+
+    def _has_insufficient_memory_failure(self, instance_id: str) -> bool:
+        try:
+            response = self._kubernetes.get(
+                self._resource_url("", "pods"),
+                params={
+                    "labelSelector": f"codefactory.io/inference-instance={instance_id}"
+                },
+            )
+            response.raise_for_status()
+            body = response.json()
+        except Exception:
+            return False
+        pods = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(pods, list):
+            return False
+        for pod in pods:
+            if not isinstance(pod, dict):
+                continue
+            metadata = pod.get("metadata")
+            labels = metadata.get("labels") if isinstance(metadata, dict) else None
+            if (
+                not isinstance(labels, dict)
+                or labels.get("codefactory.io/inference-instance") != instance_id
+            ):
+                continue
+            status = pod.get("status")
+            conditions = status.get("conditions") if isinstance(status, dict) else None
+            if not isinstance(conditions, list):
+                continue
+            for condition in conditions:
+                if (
+                    isinstance(condition, dict)
+                    and condition.get("type") == "PodScheduled"
+                    and condition.get("status") == "False"
+                    and condition.get("reason") == "Unschedulable"
+                    and isinstance(condition.get("message"), str)
+                    and re.search(
+                        r"\binsufficient memory\b",
+                        condition["message"],
+                        re.IGNORECASE,
+                    )
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _memory_failure_text(value: object) -> bool:
+        return isinstance(value, str) and bool(
+            RUNTIME_MEMORY_FAILURE.search(value[:65536])
+        )
+
+    def _has_runtime_memory_failure(self, instance_id: str) -> bool:
+        try:
+            response = self._kubernetes.get(
+                self._resource_url("", "pods"),
+                params={
+                    "labelSelector": f"codefactory.io/inference-instance={instance_id}"
+                },
+            )
+            response.raise_for_status()
+            body = response.json()
+        except Exception:
+            return False
+        pods = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(pods, list):
+            return False
+        for pod in pods:
+            if not isinstance(pod, dict):
+                continue
+            metadata = pod.get("metadata")
+            labels = metadata.get("labels") if isinstance(metadata, dict) else None
+            name = metadata.get("name") if isinstance(metadata, dict) else None
+            if (
+                not isinstance(labels, dict)
+                or labels.get("codefactory.io/inference-instance") != instance_id
+                or not isinstance(name, str)
+                or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", name)
+            ):
+                continue
+            status = pod.get("status")
+            if not isinstance(status, dict):
+                continue
+            container_statuses = status.get("containerStatuses", [])
+            inspect_logs = status.get("phase") != "Running"
+            if isinstance(container_statuses, list):
+                for container_status in container_statuses:
+                    if not isinstance(container_status, dict):
+                        continue
+                    for state_name in ("state", "lastState"):
+                        state = container_status.get(state_name)
+                        if not isinstance(state, dict):
+                            continue
+                        if "waiting" in state or "terminated" in state:
+                            inspect_logs = True
+                        for state_detail in state.values():
+                            if not isinstance(state_detail, dict):
+                                continue
+                            if state_detail.get("reason") == "OOMKilled":
+                                return True
+                            if self._memory_failure_text(state_detail.get("message")):
+                                return True
+            try:
+                events_response = self._kubernetes.get(
+                    self._resource_url("", "events"),
+                    params={"fieldSelector": f"involvedObject.name={name}"},
+                )
+                events_response.raise_for_status()
+                events_body = events_response.json()
+                events = (
+                    events_body.get("items", [])
+                    if isinstance(events_body, dict)
+                    else []
+                )
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("reason") in {
+                        "FailedScheduling",
+                        "Failed",
+                        "BackOff",
+                    } and self._memory_failure_text(event.get("message")):
+                        return True
+            except Exception:
+                pass
+            if inspect_logs:
+                try:
+                    log_response = self._kubernetes.get(
+                        self._resource_url("", f"pods/{quote(name, safe='')}/log"),
+                        params={"container": CONTAINER_NAME, "tailLines": 100},
+                    )
+                    log_response.raise_for_status()
+                    if self._memory_failure_text(log_response.text):
+                        return True
+                except Exception:
+                    pass
+        return False
 
     def _delete_workload(self, instance_id: str) -> None:
         name = _deployment_name(instance_id)
@@ -519,13 +870,7 @@ class ModelRolloutReconciler:
                 self._sleep(min(self._poll_seconds, remaining))
 
     def _deployment_url(self, instance_id: str) -> str:
-        deployment = (
-            "llama-cpp-server"
-            if instance_id == "gpu"
-            else "llama-cpp-server-cpu"
-            if instance_id == "cpu"
-            else f"llama-cpp-server-{instance_id}"
-        )
+        deployment = _deployment_name(instance_id)
         return f"/apis/apps/v1/namespaces/{NAMESPACE}/deployments/{deployment}"
 
     def _get_deployment(self, instance_id: str) -> dict[str, object]:

@@ -8,8 +8,11 @@ import httpx
 import importlib
 import logging
 import os
+import re
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -22,8 +25,10 @@ from starlette.concurrency import run_in_threadpool
 from langgraph_service.agent_config import AgentConfig
 from langgraph_service.agent_roster import AgentRoster
 from langgraph_service.inference_config import (
+    GPU_MEMORY_REQUEST_GIB,
     InferenceInstance,
     InferenceInstanceConfig,
+    inference_service_url,
 )
 from langgraph_service.inference_metrics import PrometheusInferenceMetrics
 from langgraph_service.model_download import (
@@ -41,7 +46,10 @@ from langgraph_service.storage.agent_roster_store import (
 from langgraph_service.storage.config_store import PostgresAgentConfigStore
 from langgraph_service.storage.inference_config_store import (
     PostgresInferenceInstanceConfigStore,
+    WORKLOAD_CONTEXT_MEMORY_FAILURE,
     WORKLOAD_FAILURE,
+    WORKLOAD_INSUFFICIENT_CPU_FAILURE,
+    WORKLOAD_INSUFFICIENT_MEMORY_FAILURE,
 )
 from langgraph_service.storage.model_download_store import (
     ModelDownloadRequest,
@@ -60,6 +68,241 @@ from langgraph_service.workflow.service import LangGraphTaskService
 from langgraph_service.worker import LangGraphEventWorker
 
 logger = logging.getLogger(__name__)
+SERVICE_ACCOUNT_DIRECTORY = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
+GPU_PRODUCT = "Tesla-P40"
+GPU_RESOURCE = "nvidia.com/gpu"
+MAX_GPU_COUNT = 32
+INFERENCE_NODE_NAME = "k8s-node01"
+GIB = 1024**3
+MAX_MEMORY_REQUEST_GIB = 128
+_KUBERNETES_MEMORY_QUANTITY = re.compile(
+    r"^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|K|M|G|T|P|E)?$"
+)
+_MEMORY_QUANTITY_MULTIPLIERS = {
+    "n": Decimal("1e-9"),
+    "u": Decimal("1e-6"),
+    "m": Decimal("1e-3"),
+    "k": Decimal(1000),
+    "K": Decimal(1000),
+    "M": Decimal(1000**2),
+    "G": Decimal(1000**3),
+    "T": Decimal(1000**4),
+    "P": Decimal(1000**5),
+    "E": Decimal(1000**6),
+    "Ki": Decimal(1024),
+    "Mi": Decimal(1024**2),
+    "Gi": Decimal(1024**3),
+    "Ti": Decimal(1024**4),
+    "Pi": Decimal(1024**5),
+    "Ei": Decimal(1024**6),
+}
+
+
+def _memory_quantity_bytes(value: object) -> int:
+    if not isinstance(value, str):
+        raise ValueError("Kubernetes memory quantity is invalid")
+    match = _KUBERNETES_MEMORY_QUANTITY.fullmatch(value)
+    if match is None:
+        raise ValueError("Kubernetes memory quantity is invalid")
+    try:
+        quantity = Decimal(match.group(1)) * _MEMORY_QUANTITY_MULTIPLIERS.get(
+            match.group(2), Decimal(1)
+        )
+    except InvalidOperation as error:
+        raise ValueError("Kubernetes memory quantity is invalid") from error
+    if not quantity.is_finite() or quantity < 0:
+        raise ValueError("Kubernetes memory quantity is invalid")
+    return int(quantity.to_integral_value(rounding=ROUND_CEILING))
+
+
+def _container_memory_request_bytes(container: object) -> int:
+    if not isinstance(container, dict):
+        raise ValueError("Kubernetes Pod container data is invalid")
+    resources = container.get("resources", {})
+    requests = resources.get("requests", {}) if isinstance(resources, dict) else None
+    if not isinstance(requests, dict):
+        raise ValueError("Kubernetes Pod memory requests are invalid")
+    if "memory" not in requests:
+        return 0
+    return _memory_quantity_bytes(requests["memory"])
+
+
+def _pod_memory_request_bytes(pod: object) -> int:
+    spec = pod.get("spec") if isinstance(pod, dict) else None
+    if not isinstance(spec, dict):
+        raise ValueError("Kubernetes Pod data is invalid")
+    pod_resources = spec.get("resources")
+    if isinstance(pod_resources, dict):
+        pod_requests = pod_resources.get("requests", {})
+        if isinstance(pod_requests, dict) and "memory" in pod_requests:
+            request_bytes = _memory_quantity_bytes(pod_requests["memory"])
+        else:
+            request_bytes = None
+    else:
+        request_bytes = None
+
+    if request_bytes is None:
+        containers = spec.get("containers", [])
+        init_containers = spec.get("initContainers", [])
+        if not isinstance(containers, list) or not isinstance(init_containers, list):
+            raise ValueError("Kubernetes Pod container data is invalid")
+        app_request = sum(
+            _container_memory_request_bytes(container) for container in containers
+        )
+        restartable_init_request = 0
+        effective_init_request = 0
+        for container in init_containers:
+            container_request = _container_memory_request_bytes(container)
+            if container.get("restartPolicy") == "Always":
+                restartable_init_request += container_request
+                effective_init_request = max(
+                    effective_init_request, restartable_init_request
+                )
+            else:
+                effective_init_request = max(
+                    effective_init_request,
+                    restartable_init_request + container_request,
+                )
+        request_bytes = max(
+            app_request + restartable_init_request, effective_init_request
+        )
+
+    overhead = spec.get("overhead", {})
+    if not isinstance(overhead, dict):
+        raise ValueError("Kubernetes Pod overhead is invalid")
+    if "memory" in overhead:
+        request_bytes += _memory_quantity_bytes(overhead["memory"])
+    return request_bytes
+
+
+def _available_memory_request_max_gib(nodes_body: object, pods_body: object) -> int:
+    nodes = nodes_body.get("items") if isinstance(nodes_body, dict) else None
+    pods = pods_body.get("items") if isinstance(pods_body, dict) else None
+    if not isinstance(nodes, list) or not isinstance(pods, list):
+        raise ValueError("Kubernetes memory inventory is invalid")
+    matching_nodes = [
+        node
+        for node in nodes
+        if isinstance(node, dict)
+        and isinstance(node.get("metadata"), dict)
+        and node["metadata"].get("name") == INFERENCE_NODE_NAME
+    ]
+    if len(matching_nodes) != 1:
+        raise ValueError("Kubernetes inference node is unavailable")
+    status = matching_nodes[0].get("status", {})
+    allocatable = status.get("allocatable", {}) if isinstance(status, dict) else None
+    if not isinstance(allocatable, dict) or "memory" not in allocatable:
+        raise ValueError("Kubernetes node memory capacity is invalid")
+    allocatable_bytes = _memory_quantity_bytes(allocatable["memory"])
+    requested_bytes = 0
+    for pod in pods:
+        if not isinstance(pod, dict):
+            raise ValueError("Kubernetes Pod inventory is invalid")
+        spec = pod.get("spec", {})
+        status = pod.get("status", {})
+        if not isinstance(spec, dict) or not isinstance(status, dict):
+            raise ValueError("Kubernetes Pod inventory is invalid")
+        if spec.get("nodeName") != INFERENCE_NODE_NAME:
+            continue
+        if status.get("phase") in {"Succeeded", "Failed"}:
+            continue
+        requested_bytes += _pod_memory_request_bytes(pod)
+    available_bytes = max(0, allocatable_bytes - requested_bytes)
+    return min(MAX_MEMORY_REQUEST_GIB, available_bytes // GIB)
+
+
+def _read_available_memory_request_max_gib() -> int:
+    host = os.environ.get("KUBERNETES_SERVICE_HOST", "").strip()
+    port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+    account_directory = SERVICE_ACCOUNT_DIRECTORY
+    ca_file = account_directory / "ca.crt"
+    token_file = account_directory / "token"
+    if not host or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("Kubernetes inventory settings are unavailable")
+    api_token = token_file.read_text(encoding="utf-8").strip()
+    if not api_token or not ca_file.is_file():
+        raise ValueError("Kubernetes service account credentials are unavailable")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    with httpx.Client(
+        base_url=f"https://{host}:{port}",
+        headers={"Authorization": f"Bearer {api_token}"},
+        timeout=5,
+        verify=str(ca_file),
+        trust_env=False,
+    ) as client:
+        nodes_response = client.get("/api/v1/nodes")
+        nodes_response.raise_for_status()
+        nodes_body = nodes_response.json()
+        pods = []
+        params = {"fieldSelector": f"spec.nodeName={INFERENCE_NODE_NAME}"}
+        while True:
+            pods_response = client.get("/api/v1/pods", params=params)
+            pods_response.raise_for_status()
+            page = pods_response.json()
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                raise ValueError("Kubernetes Pod inventory is invalid")
+            pods.extend(page["items"])
+            metadata = page.get("metadata", {})
+            continue_token = (
+                metadata.get("continue") if isinstance(metadata, dict) else None
+            )
+            if not continue_token:
+                break
+            params["continue"] = continue_token
+    return _available_memory_request_max_gib(nodes_body, {"items": pods})
+
+
+def _gpu_count_from_nodes(body: object) -> int:
+    nodes = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(nodes, list):
+        raise ValueError("Kubernetes node inventory is invalid")
+    count = 0
+    for node in nodes:
+        metadata = node.get("metadata", {}) if isinstance(node, dict) else {}
+        labels = metadata.get("labels", {}) if isinstance(metadata, dict) else {}
+        status = node.get("status", {}) if isinstance(node, dict) else {}
+        allocatable = status.get("allocatable", {}) if isinstance(status, dict) else {}
+        if not isinstance(labels, dict) or labels.get(GPU_PRODUCT_LABEL) != GPU_PRODUCT:
+            continue
+        value = allocatable.get(GPU_RESOURCE) if isinstance(allocatable, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool):
+            node_count = value
+        elif isinstance(value, str) and value.isdecimal():
+            node_count = int(value)
+        else:
+            raise ValueError("Kubernetes GPU capacity is invalid")
+        count += node_count
+    if count > MAX_GPU_COUNT:
+        raise ValueError("Kubernetes GPU capacity exceeds the supported limit")
+    return count
+
+
+def _read_gpu_inventory_count() -> int:
+    host = os.environ.get("KUBERNETES_SERVICE_HOST", "").strip()
+    port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+    account_directory = SERVICE_ACCOUNT_DIRECTORY
+    ca_file = account_directory / "ca.crt"
+    token_file = account_directory / "token"
+    if not host or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("Kubernetes inventory settings are unavailable")
+    api_token = token_file.read_text(encoding="utf-8").strip()
+    if not api_token or not ca_file.is_file():
+        raise ValueError("Kubernetes service account credentials are unavailable")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    with httpx.Client(
+        base_url=f"https://{host}:{port}",
+        headers={"Authorization": f"Bearer {api_token}"},
+        timeout=5,
+        verify=str(ca_file),
+        trust_env=False,
+    ) as client:
+        response = client.get("/api/v1/nodes")
+        response.raise_for_status()
+        body = response.json()
+    return _gpu_count_from_nodes(body)
 
 
 class AgentConfigUpdate(AgentConfig):
@@ -97,17 +340,32 @@ class InferenceInstanceUpdate(BaseModel):
     )
 
 
+class InferenceInstanceContextUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    updated_by: str = Field(
+        strict=True,
+        min_length=1,
+        max_length=39,
+        pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$",
+    )
+
+
 class InferenceInstanceCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     instance_id: InferenceInstance
+    gpu_count: int = Field(strict=True, ge=0, le=32)
+    cpu_enabled: bool
     model_filename: str = Field(
         min_length=6,
         max_length=205,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf$",
     )
-    context_size: int = Field(strict=True, ge=512, le=16384)
-    threads: int = Field(strict=True, ge=1, le=8)
+    memory_request_gib: int | None = Field(default=None, strict=True, ge=1, le=128)
+    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    threads: int | None = Field(default=None, strict=True, ge=1)
     created_by: str = Field(
         strict=True,
         min_length=1,
@@ -115,12 +373,29 @@ class InferenceInstanceCreate(BaseModel):
         pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_gpu_only_memory_override(cls, values):
+        if (
+            isinstance(values, dict)
+            and isinstance(values.get("gpu_count"), int)
+            and values["gpu_count"] > 0
+            and values.get("cpu_enabled") is False
+        ):
+            values = values.copy()
+            values.pop("memory_request_gib", None)
+        return values
+
     @model_validator(mode="after")
     def validate_profile_limits(self) -> "InferenceInstanceCreate":
-        if self.instance_id.startswith("cpu") and self.context_size > 4096:
-            raise ValueError("context_size exceeds the CPU instance profile limit")
-        if self.instance_id.startswith("cpu") and self.threads > 4:
-            raise ValueError("threads exceeds the CPU instance profile limit")
+        if self.gpu_count == 0 and not self.cpu_enabled:
+            raise ValueError("at least one compute resource must be selected")
+        if self.cpu_enabled and self.memory_request_gib is None:
+            raise ValueError("RAM request is required when CPU is enabled")
+        if self.cpu_enabled != (self.threads is not None):
+            raise ValueError("CPU threads must be configured only when CPU is enabled")
+        if self.gpu_count > 0 and self.threads is not None and self.threads > 8:
+            raise ValueError("threads exceeds the combined GPU/CPU profile limit")
         return self
 
 
@@ -213,10 +488,13 @@ class InferenceWorkloadEvent(BaseModel):
 
     event_id: UUID
     instance_id: InferenceInstance
+    gpu_count: int = Field(ge=0, le=32)
+    cpu_enabled: bool
     operation: Literal["ensure", "delete"]
     model_filename: str
-    context_size: int = Field(ge=512, le=16384)
-    threads: int = Field(ge=1, le=8)
+    memory_request_gib: int = Field(ge=1, le=128)
+    context_size: int = Field(ge=512, le=2147483647)
+    threads: int | None = Field(default=None, ge=1)
     lease_token: UUID
     attempts: int
 
@@ -232,6 +510,17 @@ class InferenceWorkloadAcknowledgePayload(BaseModel):
 
     lease_token: UUID
     outcome: Literal["succeeded", "failed"]
+    failure_reason: (
+        Literal["context_memory", "insufficient_cpu", "insufficient_memory"] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def validate_failure_reason(self) -> "InferenceWorkloadAcknowledgePayload":
+        if self.outcome == "succeeded" and self.failure_reason is not None:
+            raise ValueError(
+                "successful inference workload cannot have a failure reason"
+            )
+        return self
 
 
 class InferenceWorkloadAcknowledgeResponse(BaseModel):
@@ -266,6 +555,13 @@ class InferenceMetricsResponse(BaseModel):
     instances: list[InferenceInstanceMetrics]
 
 
+class InferenceCapabilitiesResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    gpu_count: int = Field(ge=0, le=MAX_GPU_COUNT)
+    memory_request_max_gib: int = Field(ge=0, le=MAX_MEMORY_REQUEST_GIB)
+
+
 def _inference_instance_response(snapshot) -> dict[str, object]:
     config = snapshot.config.model_dump()
     if (
@@ -273,10 +569,12 @@ def _inference_instance_response(snapshot) -> dict[str, object]:
         and config["rollout_error"] != ROLLOUT_FAILURE
     ):
         config["rollout_error"] = ROLLOUT_FAILURE
-    if (
-        config["workload_error"] is not None
-        and config["workload_error"] != WORKLOAD_FAILURE
-    ):
+    if config["workload_error"] is not None and config["workload_error"] not in {
+        WORKLOAD_FAILURE,
+        WORKLOAD_CONTEXT_MEMORY_FAILURE,
+        WORKLOAD_INSUFFICIENT_CPU_FAILURE,
+        WORKLOAD_INSUFFICIENT_MEMORY_FAILURE,
+    }:
         config["workload_error"] = WORKLOAD_FAILURE
     return {
         "config": config,
@@ -320,6 +618,7 @@ class AgentRosterResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     roster: AgentRoster | None
+    available_instances: list[InferenceInstance]
     revision: int
     updated_at: str | None
     updated_by: str | None
@@ -347,19 +646,41 @@ def _snapshot_response(snapshot) -> dict[str, object]:
     }
 
 
-def _roster_response(snapshot: AgentRosterSnapshot) -> dict[str, object]:
+def _roster_response(
+    snapshot: AgentRosterSnapshot,
+    available_instances: tuple[InferenceInstance, ...],
+) -> dict[str, object]:
     return {
         "roster": (
             snapshot.roster.model_dump(mode="json")
             if snapshot.roster is not None
             else None
         ),
+        "available_instances": list(available_instances),
         "revision": snapshot.revision,
         "updated_at": (
             snapshot.updated_at.isoformat() if snapshot.updated_at is not None else None
         ),
         "updated_by": snapshot.updated_by,
     }
+
+
+def _resolve_inference_instance_url(
+    inference_config_store: PostgresInferenceInstanceConfigStore,
+    instance_id: str,
+) -> str:
+    try:
+        available_instances = inference_config_store.get_usable_instances()
+    except Exception as error:
+        raise ValueError(
+            "inference instance availability could not be verified"
+        ) from error
+    gpu_count = available_instances.get(instance_id)
+    if gpu_count is None:
+        raise ValueError(
+            f"assigned inference instance '{instance_id}' is missing or unavailable"
+        )
+    return inference_service_url(instance_id, gpu_count)
 
 
 def create_app() -> FastAPI:
@@ -410,7 +731,13 @@ def create_app() -> FastAPI:
         proposal_provider = None
         try:
             if module_name == "langgraph_service.workflow.workflow_operations":
-                proposal_provider = LocalLlamaCppProposalProvider.from_environment()
+                proposal_provider = LocalLlamaCppProposalProvider.from_environment(
+                    instance_url_resolver=lambda instance_id: (
+                        _resolve_inference_instance_url(
+                            inference_config_store, instance_id
+                        )
+                    )
+                )
                 operations = make_operations(
                     github_client=github_client,
                     proposal_provider=proposal_provider,
@@ -549,6 +876,32 @@ def create_app() -> FastAPI:
             ]
         }
 
+    @app.get(
+        "/internal/management/inference-capabilities",
+        response_model=InferenceCapabilitiesResponse,
+        dependencies=[Depends(authenticate_internal)],
+    )
+    async def get_inference_capabilities():
+        try:
+            reader = getattr(
+                app.state, "gpu_inventory_reader", _read_gpu_inventory_count
+            )
+            gpu_count = await run_in_threadpool(reader)
+            memory_reader = getattr(
+                app.state,
+                "memory_request_max_reader",
+                _read_available_memory_request_max_gib,
+            )
+            memory_request_max_gib = await run_in_threadpool(memory_reader)
+            return InferenceCapabilitiesResponse(
+                gpu_count=gpu_count,
+                memory_request_max_gib=memory_request_max_gib,
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="inference capabilities unavailable"
+            ) from error
+
     @app.post(
         "/internal/management/inference-instances",
         response_model=InferenceInstanceRecord,
@@ -558,10 +911,32 @@ def create_app() -> FastAPI:
     async def create_inference_instance(payload: InferenceInstanceCreate):
         config = InferenceInstanceConfig(
             instance_id=payload.instance_id,
+            gpu_count=payload.gpu_count,
+            cpu_enabled=payload.cpu_enabled,
             model_filename=payload.model_filename,
+            memory_request_gib=(
+                GPU_MEMORY_REQUEST_GIB
+                if payload.gpu_count > 0 and not payload.cpu_enabled
+                else payload.memory_request_gib
+            ),
             context_size=payload.context_size,
             threads=payload.threads,
         )
+        if payload.gpu_count:
+            try:
+                reader = getattr(
+                    app.state, "gpu_inventory_reader", _read_gpu_inventory_count
+                )
+                gpu_capacity = await run_in_threadpool(reader)
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503, detail="inference capabilities unavailable"
+                ) from error
+            if payload.gpu_count > gpu_capacity:
+                raise HTTPException(
+                    status_code=422,
+                    detail="GPU allocation exceeds supported cluster capacity",
+                )
         try:
             snapshot = await run_in_threadpool(
                 inference_config_store.create,
@@ -617,14 +992,11 @@ def create_app() -> FastAPI:
     ):
         if payload.instance_id != instance_id:
             raise HTTPException(status_code=422, detail="instance does not match path")
-        config = InferenceInstanceConfig(
-            instance_id=payload.instance_id,
-            model_filename=payload.model_filename,
-        )
         try:
             snapshot = await run_in_threadpool(
                 inference_config_store.update,
-                config,
+                payload.instance_id,
+                payload.model_filename,
                 updated_by=payload.updated_by,
             )
         except ValueError as error:
@@ -651,6 +1023,43 @@ def create_app() -> FastAPI:
             ) from error
         return _inference_instance_response(snapshot)
 
+    @app.put(
+        "/internal/management/inference-instances/{instance_id}/context",
+        response_model=InferenceInstanceRecord,
+        dependencies=[Depends(authenticate_internal)],
+    )
+    async def update_inference_instance_context(
+        instance_id: InferenceInstance, payload: InferenceInstanceContextUpdate
+    ):
+        try:
+            snapshot = await run_in_threadpool(
+                inference_config_store.update_context_size,
+                instance_id,
+                payload.context_size,
+                updated_by=payload.updated_by,
+            )
+        except ValueError as error:
+            detail = str(error)
+            if detail == "unknown inference instance":
+                raise HTTPException(status_code=404, detail=detail) from error
+            if detail in {
+                "inference model rollout is active",
+                "inference workload is not ready",
+            }:
+                raise HTTPException(status_code=409, detail=detail) from error
+            if detail == "context_size is invalid for the instance resource profile":
+                raise HTTPException(
+                    status_code=422, detail="context size is invalid for this instance"
+                ) from error
+            raise HTTPException(
+                status_code=422, detail="context size update was rejected"
+            ) from error
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="inference configuration unavailable"
+            ) from error
+        return _inference_instance_response(snapshot)
+
     @app.delete(
         "/internal/management/inference-instances/{instance_id}",
         dependencies=[Depends(authenticate_internal)],
@@ -665,7 +1074,7 @@ def create_app() -> FastAPI:
             if detail in {
                 "inference model download is active",
                 "inference model rollout is active",
-                "inference workload is not ready",
+                "inference workload deletion is active",
             }:
                 raise HTTPException(status_code=409, detail=detail) from error
             raise HTTPException(
@@ -819,6 +1228,7 @@ def create_app() -> FastAPI:
                 event_id,
                 payload.lease_token,
                 succeeded=payload.outcome == "succeeded",
+                failure_reason=payload.failure_reason,
             )
         except ValueError as error:
             detail = str(error)
@@ -860,11 +1270,14 @@ def create_app() -> FastAPI:
     async def get_agent_roster():
         try:
             snapshot = await run_in_threadpool(roster_store.get)
+            available_instances = await run_in_threadpool(
+                inference_config_store.get_usable_instance_ids
+            )
         except Exception as error:
             raise HTTPException(
                 status_code=503, detail="agent roster unavailable"
             ) from error
-        return _roster_response(snapshot)
+        return _roster_response(snapshot, available_instances)
 
     @app.put(
         "/internal/management/agent-roster",
@@ -873,19 +1286,32 @@ def create_app() -> FastAPI:
     )
     async def update_agent_roster(payload: AgentRosterUpdate):
         try:
+            available_instances = await run_in_threadpool(
+                inference_config_store.get_usable_instance_ids
+            )
+            unavailable = set(payload.roster.instance_assignments.values()) - set(
+                available_instances
+            )
+            if unavailable:
+                raise HTTPException(
+                    status_code=422,
+                    detail="an assigned inference instance is missing or unavailable",
+                )
             snapshot = await run_in_threadpool(
                 roster_store.update,
                 payload.roster,
                 expected_revision=payload.expected_revision,
                 updated_by=payload.updated_by,
             )
+        except HTTPException:
+            raise
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except Exception as error:
             raise HTTPException(
                 status_code=503, detail="agent roster unavailable"
             ) from error
-        return _roster_response(snapshot)
+        return _roster_response(snapshot, available_instances)
 
     @app.get(
         "/internal/management/executions",

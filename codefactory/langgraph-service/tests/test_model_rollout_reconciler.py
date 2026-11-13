@@ -3,7 +3,11 @@ from uuid import uuid4
 
 import httpx
 
-from langgraph_service.model_rollout_reconciler import ModelRolloutReconciler
+from langgraph_service.inference_config import inference_service_url
+from langgraph_service.model_rollout_reconciler import (
+    ModelRolloutReconciler,
+    _deployment_name,
+)
 
 
 def _event(**overrides):
@@ -65,14 +69,40 @@ def _reconciler(service_transport, kubernetes_transport, **kwargs):
     )
 
 
-def _workload_event(operation="ensure", instance_id="gpu-secondary"):
+def test_custom_instance_uses_consistent_workload_and_runtime_service_name():
+    instance_id = "gpu-custom-instance"
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+    )
+    workload_name = _deployment_name(instance_id)
+
+    assert workload_name == "llama-cpp-server-gpu-custom-instance"
+    assert reconciler._deployment_url(instance_id).endswith(
+        f"/deployments/{workload_name}"
+    )
+    assert inference_service_url(instance_id, 1) == (
+        f"http://{workload_name}.inference.svc.cluster.local:8080"
+    )
+
+
+def _workload_event(
+    operation="ensure",
+    instance_id="gpu-secondary",
+    gpu_count=2,
+    cpu_enabled=True,
+    threads=3,
+):
     return {
         "event_id": str(uuid4()),
         "instance_id": instance_id,
+        "gpu_count": gpu_count,
+        "cpu_enabled": cpu_enabled,
         "operation": operation,
         "model_filename": "approved.gguf",
-        "context_size": 4096 if instance_id.startswith("cpu") else 8192,
-        "threads": 3,
+        "memory_request_gib": 8,
+        "context_size": 4096 if gpu_count == 0 else 8192,
+        "threads": threads if cpu_enabled else None,
         "lease_token": str(uuid4()),
         "attempts": 1,
     }
@@ -101,7 +131,18 @@ spec:
     spec:
       containers:
       - name: llama-server
-        args: [--model, /models/model.gguf]
+        args:
+        - --model
+        - /models/model.gguf
+        - --device
+        - "CUDA0,CUDA1"
+        - --tensor-split
+        - "1,1"
+        resources:
+            requests:
+                nvidia.com/gpu: "2"
+            limits:
+                nvidia.com/gpu: "2"
         ports:
         - name: http
           containerPort: 8080
@@ -188,6 +229,49 @@ def test_reconciler_patches_only_the_mapped_deployment_and_acks_ready():
     assert b"gpu:7:" in patched
     assert acknowledgments[0][0].endswith(f"/{event['event_id']}/ack")
     assert b'"outcome":"succeeded"' in acknowledgments[0][1]
+
+
+def test_workload_lifecycle_accepts_large_context_events(monkeypatch):
+    ensured = []
+    deleted = []
+    reconciler = _reconciler(
+        httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"status": "succeeded"})
+        ),
+        httpx.MockTransport(lambda _request: httpx.Response(404)),
+    )
+    monkeypatch.setattr(
+        reconciler, "_ensure_workload", lambda *args: ensured.append(args)
+    )
+    monkeypatch.setattr(
+        reconciler, "_delete_workload", lambda instance_id: deleted.append(instance_id)
+    )
+
+    delete_event = _workload_event(
+        operation="delete",
+        instance_id="gpu-1-ctx-65536-ornith-1-5-35b-q4-k-m",
+    )
+    delete_event["context_size"] = 65536
+    ensure_event = _workload_event(
+        operation="ensure",
+        instance_id="gpu-2-ctx-32768-ornith-1-5-35b-q4-k-m",
+    )
+    ensure_event["context_size"] = 32768
+
+    assert reconciler.process_workload(delete_event) == "succeeded"
+    assert reconciler.process_workload(ensure_event) == "succeeded"
+    assert deleted == [delete_event["instance_id"]]
+    assert ensured == [
+        (
+            ensure_event["instance_id"],
+            "approved.gguf",
+            2,
+            True,
+            8,
+            32768,
+            3,
+        )
+    ]
 
 
 def test_unsafe_filename_is_failed_without_kubernetes_access():
@@ -292,6 +376,7 @@ def test_reconciler_fails_ack_when_deployment_does_not_converge():
 
 def test_workload_create_waits_for_deployment_rollout_convergence(tmp_path):
     event = _workload_event()
+    event["context_size"] = 65536
     templates = tmp_path / "templates"
     _write_templates(templates)
     resources = {}
@@ -353,8 +438,12 @@ def test_workload_create_waits_for_deployment_rollout_convergence(tmp_path):
     assert created["spec"]["template"]["spec"]["containers"][0]["args"] == [
         "--model",
         "/models/approved.gguf",
+        "--device",
+        "CUDA0,CUDA1",
+        "--tensor-split",
+        "1,1",
         "--ctx-size",
-        "8192",
+        "65536",
         "--threads",
         "3",
     ]
@@ -371,6 +460,347 @@ def test_workload_create_waits_for_deployment_rollout_convergence(tmp_path):
     )
     assert acknowledgments[0][0].endswith(f"/{event['event_id']}/ack")
     assert b'"outcome":"succeeded"' in acknowledgments[0][1]
+
+
+def test_context_memory_startup_failure_is_acknowledged_with_safe_category(tmp_path):
+    event = _workload_event()
+    templates = tmp_path / "templates"
+    _write_templates(templates)
+    resources = {}
+    acknowledgments = []
+
+    def kubernetes(request):
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/pods"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {
+                                "name": "llama-cpp-server-gpu-secondary-abc",
+                                "labels": {
+                                    "codefactory.io/inference-instance": "gpu-secondary"
+                                },
+                            },
+                            "status": {
+                                "phase": "Failed",
+                                "containerStatuses": [
+                                    {
+                                        "name": "llama-server",
+                                        "state": {
+                                            "terminated": {"reason": "OOMKilled"}
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.method == "GET":
+            resource = resources.get(path)
+            if resource and resource.get("kind") == "Deployment":
+                resource["status"] = {
+                    "observedGeneration": 1,
+                    "replicas": 1,
+                    "updatedReplicas": 0,
+                    "availableReplicas": 0,
+                }
+            return (
+                httpx.Response(200, json=resource) if resource else httpx.Response(404)
+            )
+        if request.method == "POST":
+            resource = json.loads(request.read())
+            resource.setdefault("metadata", {})["generation"] = 1
+            if resource["kind"] == "Deployment":
+                resource["status"] = {"observedGeneration": 1}
+                group, kind = "/apis/apps/v1", "deployments"
+            else:
+                group, kind = "/api/v1", "services"
+            resources[
+                f"{group}/namespaces/inference/{kind}/{resource['metadata']['name']}"
+            ] = resource
+            return httpx.Response(201, json=resource)
+        raise AssertionError(f"unexpected Kubernetes method: {request.method}")
+
+    def service(request):
+        acknowledgments.append(json.loads(request.read()))
+        return httpx.Response(
+            200, json={"event_id": event["event_id"], "status": "retrying"}
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(service),
+        httpx.MockTransport(kubernetes),
+        template_directory=templates,
+    )
+
+    assert reconciler.process_workload(event) == "retrying"
+    assert acknowledgments == [
+        {
+            "lease_token": event["lease_token"],
+            "outcome": "failed",
+            "failure_reason": "context_memory",
+        }
+    ]
+
+
+def test_runtime_allocation_logs_are_classified_without_returning_raw_text():
+    requested = []
+
+    def kubernetes(request):
+        requested.append(request.url.path)
+        if request.url.path.endswith("/pods"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {
+                                "name": "llama-cpp-server-gpu-secondary-abc",
+                                "labels": {
+                                    "codefactory.io/inference-instance": "gpu-secondary"
+                                },
+                            },
+                            "status": {"phase": "Failed"},
+                        }
+                    ]
+                },
+            )
+        if request.url.path.endswith("/events"):
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(
+            200, text="failed to allocate context buffer; private-marker"
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(kubernetes),
+    )
+
+    assert reconciler._has_runtime_memory_failure("gpu-secondary") is True
+    assert any(path.endswith("/log") for path in requested)
+    assert "private-marker" not in str(requested)
+
+
+def test_gpu_only_workload_omits_cpu_thread_argument(tmp_path):
+    templates = tmp_path / "templates"
+    _write_templates(templates)
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        template_directory=templates,
+    )
+
+    deployment = reconciler._load_template(
+        "gpu-only",
+        "approved.gguf",
+        gpu_count=1,
+        cpu_enabled=False,
+        memory_request_gib=12,
+        context_size=8192,
+        threads=None,
+    )
+    args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+
+    assert args[args.index("--device") + 1] == "CUDA0"
+    assert "--tensor-split" not in args
+    assert "--threads" not in args
+    resources = deployment["spec"]["template"]["spec"]["containers"][0]["resources"]
+    assert resources["requests"]["memory"] == "56Gi"
+    assert "memory" not in resources["limits"]
+
+
+def test_mixed_gpu_cpu_workload_uses_configured_memory_request(tmp_path):
+    templates = tmp_path / "templates"
+    _write_templates(templates)
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        template_directory=templates,
+    )
+
+    deployment = reconciler._load_template(
+        "gpu-cpu",
+        "approved.gguf",
+        gpu_count=1,
+        cpu_enabled=True,
+        memory_request_gib=12,
+        context_size=8192,
+        threads=3,
+    )
+
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    assert container["resources"]["requests"]["memory"] == "12Gi"
+    assert "--threads" in container["args"]
+
+
+def test_cpu_only_threads_become_request_without_cpu_limit(tmp_path):
+    templates = tmp_path / "templates"
+    _write_templates(templates)
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        template_directory=templates,
+    )
+
+    deployment = reconciler._load_template(
+        "cpu-large-request",
+        "approved.gguf",
+        gpu_count=0,
+        cpu_enabled=True,
+        memory_request_gib=12,
+        context_size=8192,
+        threads=16,
+    )
+
+    resources = deployment["spec"]["template"]["spec"]["containers"][0]["resources"]
+    assert resources["requests"] == {"memory": "12Gi", "cpu": "16"}
+    assert "cpu" not in resources["limits"]
+    assert "memory" not in resources["limits"]
+    assert "nvidia.com/gpu" not in resources["requests"]
+    assert "nvidia.com/gpu" not in resources["limits"]
+
+
+def test_unschedulable_cpu_pod_condition_is_detected():
+    def kubernetes(request):
+        assert request.url.path.endswith("/pods")
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "metadata": {
+                            "labels": {
+                                "codefactory.io/inference-instance": "cpu-large-request"
+                            }
+                        },
+                        "status": {
+                            "conditions": [
+                                {
+                                    "type": "PodScheduled",
+                                    "status": "False",
+                                    "reason": "Unschedulable",
+                                    "message": "0/1 nodes are available: 1 Insufficient cpu.",
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(kubernetes),
+    )
+
+    assert reconciler._has_insufficient_cpu_failure("cpu-large-request") is True
+
+
+def test_unschedulable_memory_pod_condition_is_detected():
+    def kubernetes(request):
+        assert request.url.path.endswith("/pods")
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "metadata": {
+                            "labels": {
+                                "codefactory.io/inference-instance": "cpu-large-request"
+                            }
+                        },
+                        "status": {
+                            "conditions": [
+                                {
+                                    "type": "PodScheduled",
+                                    "status": "False",
+                                    "reason": "Unschedulable",
+                                    "message": "0/1 nodes are available: 1 Insufficient memory.",
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(kubernetes),
+    )
+
+    assert reconciler._has_insufficient_memory_failure("cpu-large-request") is True
+
+
+def test_insufficient_cpu_failure_is_acknowledged_as_safe_category():
+    event = _workload_event(gpu_count=0, cpu_enabled=True, threads=16)
+    acknowledgments = []
+
+    def service(request):
+        acknowledgments.append(json.loads(request.read()))
+        return httpx.Response(
+            200, json={"event_id": event["event_id"], "status": "retrying"}
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(service),
+        httpx.MockTransport(lambda _request: httpx.Response(404)),
+    )
+
+    def fail_workload(*_args):
+        from langgraph_service.model_rollout_reconciler import (
+            InferenceInsufficientCPUError,
+        )
+
+        raise InferenceInsufficientCPUError("scheduler detail is not forwarded")
+
+    reconciler._ensure_workload = fail_workload
+
+    assert reconciler.process_workload(event) == "retrying"
+    assert acknowledgments == [
+        {
+            "lease_token": event["lease_token"],
+            "outcome": "failed",
+            "failure_reason": "insufficient_cpu",
+        }
+    ]
+
+
+def test_insufficient_memory_failure_is_acknowledged_as_safe_category():
+    event = _workload_event(gpu_count=0, cpu_enabled=True, threads=2)
+    acknowledgments = []
+
+    def service(request):
+        acknowledgments.append(json.loads(request.read()))
+        return httpx.Response(
+            200, json={"event_id": event["event_id"], "status": "retrying"}
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(service),
+        httpx.MockTransport(lambda _request: httpx.Response(404)),
+    )
+
+    def fail_workload(*_args):
+        from langgraph_service.model_rollout_reconciler import (
+            InferenceInsufficientMemoryError,
+        )
+
+        raise InferenceInsufficientMemoryError("scheduler detail is not forwarded")
+
+    reconciler._ensure_workload = fail_workload
+
+    assert reconciler.process_workload(event) == "retrying"
+    assert acknowledgments == [
+        {
+            "lease_token": event["lease_token"],
+            "outcome": "failed",
+            "failure_reason": "insufficient_memory",
+        }
+    ]
 
 
 def test_workload_delete_removes_only_controller_owned_resources():
@@ -529,6 +959,10 @@ def test_workload_ensure_adopts_only_known_default_resources(tmp_path):
     assert deployment_patch["spec"]["template"]["spec"]["containers"][0]["args"] == [
         "--model",
         "/models/approved.gguf",
+        "--device",
+        "CUDA0,CUDA1",
+        "--tensor-split",
+        "1,1",
         "--ctx-size",
         "8192",
         "--threads",

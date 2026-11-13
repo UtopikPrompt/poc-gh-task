@@ -10,11 +10,14 @@ from collections.abc import Mapping
 from typing import Any
 
 import psycopg
+from pydantic import TypeAdapter
 from psycopg.rows import dict_row
 
 from langgraph_service.agent_roster import AgentProfile, AgentRoster, ROLE_TOOL_PROFILES
+from langgraph_service.inference_config import InferenceInstance
 
 _GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
+_INSTANCE_ID_ADAPTER = TypeAdapter(InferenceInstance)
 
 
 @dataclass(frozen=True)
@@ -106,8 +109,11 @@ class PostgresAgentRosterStore:
             snapshot = _roster_snapshot(active)
             if snapshot.roster is None:
                 raise ValueError("an active agent roster must be configured first")
-            profile_snapshot = snapshot.roster.resolved_profiles()
-            encoded = json.dumps(profile_snapshot, separators=(",", ":"))
+            task_snapshot = {
+                "profiles": snapshot.roster.resolved_profiles(),
+                "instance_assignments": snapshot.roster.instance_assignments,
+            }
+            encoded = json.dumps(task_snapshot, separators=(",", ":"))
             cursor.execute(
                 "INSERT INTO langgraph_service.task_agent_roster_snapshot "
                 "(task_id, roster_revision, profile_snapshot) "
@@ -142,15 +148,25 @@ def _roster_snapshot(row: object) -> AgentRosterSnapshot:
 
 
 def _task_snapshot(row: dict[str, object]) -> dict[str, object]:
-    raw_profiles = row["profile_snapshot"]
-    if isinstance(raw_profiles, str):
-        raw_profiles = json.loads(raw_profiles)
+    raw_snapshot = row["profile_snapshot"]
+    if isinstance(raw_snapshot, str):
+        raw_snapshot = json.loads(raw_snapshot)
+    roles = set(ROLE_TOOL_PROFILES)
     if (
-        not isinstance(raw_profiles, Mapping)
-        or set(raw_profiles) != set(ROLE_TOOL_PROFILES)
+        not isinstance(raw_snapshot, Mapping)
+        or set(raw_snapshot) != {"profiles", "instance_assignments"}
         or not isinstance(row["roster_revision"], int)
         or isinstance(row["roster_revision"], bool)
         or row["roster_revision"] < 1
+    ):
+        raise ValueError("persisted task roster snapshot is invalid")
+    raw_profiles = raw_snapshot["profiles"]
+    raw_assignments = raw_snapshot["instance_assignments"]
+    if (
+        not isinstance(raw_profiles, Mapping)
+        or set(raw_profiles) != roles
+        or not isinstance(raw_assignments, Mapping)
+        or set(raw_assignments) != roles
     ):
         raise ValueError("persisted task roster snapshot is invalid")
     profiles = {}
@@ -161,4 +177,12 @@ def _task_snapshot(row: dict[str, object]) -> dict[str, object]:
                 "persisted task roster snapshot has an invalid tool profile"
             )
         profiles[role] = profile.model_dump(mode="json")
-    return {"revision": row["roster_revision"], "profiles": profiles}
+    instance_assignments = {
+        role: _INSTANCE_ID_ADAPTER.validate_python(instance_id)
+        for role, instance_id in raw_assignments.items()
+    }
+    return {
+        "revision": row["roster_revision"],
+        "profiles": profiles,
+        "instance_assignments": instance_assignments,
+    }

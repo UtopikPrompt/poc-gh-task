@@ -4,6 +4,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from langgraph_service.storage.migrate import (
+    INFERENCE_COMPUTE_SELECTION_MIGRATION_FILES,
+    INFERENCE_CPU_REQUEST_MIGRATION_FILES,
+    INFERENCE_UNSCHEDULABLE_MEMORY_MIGRATION_FILES,
+    AGENT_ROSTER_INSTANCE_ASSIGNMENTS_MIGRATION_FILES,
+    INFERENCE_CONTEXT_SIZE_MIGRATION_FILES,
+    INFERENCE_MEMORY_REQUEST_MIGRATION_FILES,
+    INFERENCE_RESOURCE_SELECTION_MIGRATION_FILES,
     GLOBAL_MODEL_DOWNLOADS_MIGRATION_FILES,
     INFERENCE_INSTANCE_LIFECYCLE_MIGRATION_FILES,
     INFERENCE_MODEL_APPLY_MIGRATION_FILES,
@@ -76,11 +83,101 @@ def test_inference_runtime_options_profile_selects_only_migration_017(tmp_path):
     ) == ("017_inference_runtime_options.sql",)
 
 
-def test_fresh_inference_configuration_migration_does_not_seed_instances():
+def test_inference_compute_selection_profile_selects_only_migration_018(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert (
+        tuple(path.name for path in _migration_files("inference-018", directory))
+        == INFERENCE_COMPUTE_SELECTION_MIGRATION_FILES
+    )
+
+
+def test_inference_resource_selection_profile_selects_only_migration_019(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert (
+        tuple(path.name for path in _migration_files("inference-019", directory))
+        == INFERENCE_RESOURCE_SELECTION_MIGRATION_FILES
+    )
+
+
+def test_inference_context_size_profile_selects_only_migration_020(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert (
+        tuple(path.name for path in _migration_files("inference-020", directory))
+        == INFERENCE_CONTEXT_SIZE_MIGRATION_FILES
+    )
+
+
+def test_inference_memory_request_profile_selects_only_migration_021(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert (
+        tuple(path.name for path in _migration_files("inference-021", directory))
+        == INFERENCE_MEMORY_REQUEST_MIGRATION_FILES
+    )
+
+
+def test_inference_context_without_profile_cap_selects_only_migration_022(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert tuple(
+        path.name for path in _migration_files("inference-022", directory)
+    ) == ("022_inference_context_without_profile_cap.sql",)
+
+
+def test_inference_cpu_request_profile_selects_only_migration_023(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert (
+        tuple(path.name for path in _migration_files("inference-023", directory))
+        == INFERENCE_CPU_REQUEST_MIGRATION_FILES
+    )
+
+
+def test_cpu_request_migration_removes_only_cpu_profile_thread_cap():
+    migration = (
+        Path(__file__).parents[1] / "migrations" / "023_inference_cpu_request.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "threads >= 1" in migration
+    assert "gpu_count = 0 OR threads <= 8" in migration
+    assert "Insufficient CPU is available on eligible nodes." in migration
+
+
+def test_context_migration_keeps_only_the_positive_minimum():
     migration = (
         Path(__file__).parents[1]
         / "migrations"
-        / "009_inference_instance_config.sql"
+        / "022_inference_context_without_profile_cap.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "DROP CONSTRAINT inference_instance_context_size_check" in migration
+    assert "CHECK (context_size >= 512)" in migration
+    assert "2147483647" not in migration
+
+
+def test_resource_selection_migration_preserves_existing_compute_settings():
+    migration = (
+        Path(__file__).parents[1]
+        / "migrations"
+        / "019_inference_resource_selections.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "SET cpu_enabled = compute_type = 'cpu'" in migration
+    assert (
+        "threads = CASE WHEN compute_type = 'cpu' THEN threads ELSE NULL END"
+        in migration
+    )
+    assert migration.index("SET cpu_enabled = compute_type = 'cpu'") < migration.index(
+        "DROP COLUMN compute_type"
+    )
+
+
+def test_fresh_inference_configuration_migration_does_not_seed_instances():
+    migration = (
+        Path(__file__).parents[1] / "migrations" / "009_inference_instance_config.sql"
     )
 
     assert "INSERT INTO langgraph_service.inference_instance_config" not in (
@@ -166,7 +263,7 @@ def test_agent_repair_request_migration_follows_feedback_reply_migration():
 
 
 def test_inference_instance_and_rollout_migrations_are_registered_in_order():
-    assert MIGRATION_FILES[-10:] == (
+    assert MIGRATION_FILES[-18:] == (
         "008_langgraph_model_profile.sql",
         "009_inference_instance_config.sql",
         "010_inference_model_downloads.sql",
@@ -177,4 +274,44 @@ def test_inference_instance_and_rollout_migrations_are_registered_in_order():
         "015_inference_instance_lifecycle.sql",
         "016_inference_workload_lifecycle.sql",
         "017_inference_runtime_options.sql",
+        "018_explicit_inference_compute.sql",
+        "019_inference_resource_selections.sql",
+        "020_large_inference_context.sql",
+        "021_inference_memory_request.sql",
+        "022_inference_context_without_profile_cap.sql",
+        "023_inference_cpu_request.sql",
+        "024_inference_unschedulable_memory.sql",
+        "025_agent_roster_instance_assignments.sql",
     )
+
+
+def test_inference_unschedulable_memory_profile_selects_only_migration_024(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert (
+        tuple(path.name for path in _migration_files("inference-024", directory))
+        == INFERENCE_UNSCHEDULABLE_MEMORY_MIGRATION_FILES
+    )
+
+
+def test_agent_roster_profile_selects_only_migration_025(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert (
+        tuple(path.name for path in _migration_files("agent-roster-025", directory))
+        == AGENT_ROSTER_INSTANCE_ASSIGNMENTS_MIGRATION_FILES
+    )
+
+
+def test_agent_roster_migration_only_adds_a_missing_empty_instance_map():
+    migration = (
+        Path(__file__).parents[1]
+        / "migrations"
+        / "025_agent_roster_instance_assignments.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "jsonb_set(" in migration
+    assert "'{instance_assignments}'" in migration
+    assert "'{}'::jsonb" in migration
+    assert "NOT (roster_document ? 'instance_assignments')" in migration
+    assert "revision =" not in migration

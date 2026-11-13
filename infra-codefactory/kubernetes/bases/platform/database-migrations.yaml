@@ -44,7 +44,21 @@ spec:
         imagePullPolicy: Always
         command: [ "sh", "-ec" ]
         args:
-        - cp /app/migrations/001_checkpoint_schema.sql /migrations/001_checkpoint_schema.sql && cp /app/migrations/002_agent_config.sql /migrations/002_agent_config.sql && cp /app/migrations/003_agent_roster.sql /migrations/003_agent_roster.sql && cp /app/migrations/008_langgraph_model_profile.sql /migrations/008_langgraph_model_profile.sql && cp /app/migrations/009_inference_instance_config.sql /migrations/009_inference_instance_config.sql && cp /app/migrations/010_inference_model_downloads.sql /migrations/010_inference_model_downloads.sql && cp /app/migrations/011_inference_model_rollouts.sql /migrations/011_inference_model_rollouts.sql && cp /app/migrations/012_multiple_inference_instances.sql /migrations/012_multiple_inference_instances.sql && cp /app/migrations/013_global_model_downloads.sql /migrations/013_global_model_downloads.sql && cp /app/migrations/014_inference_model_apply.sql /migrations/014_inference_model_apply.sql && cp /app/migrations/015_inference_instance_lifecycle.sql /migrations/015_inference_instance_lifecycle.sql && cp /app/migrations/016_inference_workload_lifecycle.sql /migrations/016_inference_workload_lifecycle.sql && cp /app/migrations/017_inference_runtime_options.sql /migrations/017_inference_runtime_options.sql
+        - cp /app/migrations/001_checkpoint_schema.sql /migrations/001_checkpoint_schema.sql && cp /app/migrations/002_agent_config.sql /migrations/002_agent_config.sql && cp /app/migrations/003_agent_roster.sql /migrations/003_agent_roster.sql && cp /app/migrations/008_langgraph_model_profile.sql /migrations/008_langgraph_model_profile.sql && cp /app/migrations/009_inference_instance_config.sql /migrations/009_inference_instance_config.sql && cp /app/migrations/010_inference_model_downloads.sql /migrations/010_inference_model_downloads.sql && cp /app/migrations/011_inference_model_rollouts.sql /migrations/011_inference_model_rollouts.sql && cp /app/migrations/012_multiple_inference_instances.sql /migrations/012_multiple_inference_instances.sql && cp /app/migrations/013_global_model_downloads.sql /migrations/013_global_model_downloads.sql && cp /app/migrations/014_inference_model_apply.sql /migrations/014_inference_model_apply.sql && cp /app/migrations/015_inference_instance_lifecycle.sql /migrations/015_inference_instance_lifecycle.sql && cp /app/migrations/016_inference_workload_lifecycle.sql /migrations/016_inference_workload_lifecycle.sql && cp /app/migrations/017_inference_runtime_options.sql /migrations/017_inference_runtime_options.sql && cp /app/migrations/018_explicit_inference_compute.sql /migrations/018_explicit_inference_compute.sql && cp /app/migrations/019_inference_resource_selections.sql /migrations/019_inference_resource_selections.sql && cp /app/migrations/020_large_inference_context.sql /migrations/020_large_inference_context.sql && cp /app/migrations/021_inference_memory_request.sql /migrations/021_inference_memory_request.sql
+        volumeMounts:
+        - name: migrations
+          mountPath: /migrations
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ "ALL" ]
+      - name: copy-inference-resource-migrations
+        image: codefactory/langgraph-service:dev
+        imagePullPolicy: Always
+        command: [ "sh", "-ec" ]
+        args:
+        - cp /app/migrations/022_inference_context_without_profile_cap.sql /migrations/022_inference_context_without_profile_cap.sql && cp /app/migrations/023_inference_cpu_request.sql /migrations/023_inference_cpu_request.sql && cp /app/migrations/024_inference_unschedulable_memory.sql /migrations/024_inference_unschedulable_memory.sql && cp /app/migrations/025_agent_roster_instance_assignments.sql /migrations/025_agent_roster_instance_assignments.sql
         volumeMounts:
         - name: migrations
           mountPath: /migrations

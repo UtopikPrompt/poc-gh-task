@@ -1,0 +1,13 @@
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: inference-diagnostics-role-namespace
+patch: |-
+  - op: replace
+    path: /metadata/namespace
+    value: inference
+target:
+  group: rbac.authorization.k8s.io
+  version: v1
+  kind: Role
+  name: codefactory-langgraph-inference-diagnostics

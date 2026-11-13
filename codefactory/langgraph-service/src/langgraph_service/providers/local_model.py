@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+from collections.abc import Callable
 from collections.abc import Mapping
 from typing import Literal
 from urllib.parse import urlparse
@@ -28,6 +29,7 @@ class LocalLlamaCppProposalProvider:
         base_url: str = DEFAULT_LLAMA_CPP_URL,
         transport: httpx.BaseTransport | None = None,
         timeout_seconds: float = 45.0,
+        instance_url_resolver: Callable[[str], str] | None = None,
     ):
         _validate_local_url(base_url)
         _validate_local_url(CPU_LLAMA_CPP_URL)
@@ -39,6 +41,7 @@ class LocalLlamaCppProposalProvider:
                 CPU_LLAMA_CPP_URL, transport, timeout_seconds
             ),
         }
+        self._instance_url_resolver = instance_url_resolver
 
     @staticmethod
     def _make_client(
@@ -61,12 +64,18 @@ class LocalLlamaCppProposalProvider:
             raise ValueError("unsupported local model profile") from error
 
     @classmethod
-    def from_environment(cls) -> LocalLlamaCppProposalProvider:
-        return cls(base_url=os.environ.get("LLAMA_CPP_URL", DEFAULT_LLAMA_CPP_URL))
+    def from_environment(
+        cls, *, instance_url_resolver: Callable[[str], str]
+    ) -> LocalLlamaCppProposalProvider:
+        return cls(
+            base_url=os.environ.get("LLAMA_CPP_URL", DEFAULT_LLAMA_CPP_URL),
+            instance_url_resolver=instance_url_resolver,
+        )
 
     def complete(
         self,
         *,
+        instance_id: str,
         prompt: str,
         response_schema: Mapping[str, object],
         max_tokens: int,
@@ -81,6 +90,13 @@ class LocalLlamaCppProposalProvider:
             raise ValueError("model completion token limit is invalid")
         if timeout_seconds is not None and not 1 <= timeout_seconds <= 90:
             raise ValueError("local model timeout must be between 1 and 90 seconds")
+        if self._instance_url_resolver is None:
+            raise ValueError(
+                f"assigned inference instance '{instance_id}' is unavailable: "
+                "runtime instance routing is not configured"
+            )
+        instance_url = self._instance_url_resolver(instance_id)
+        _validate_local_url(instance_url)
         request_payload = {
             "prompt": prompt,
             "temperature": 0,
@@ -98,7 +114,10 @@ class LocalLlamaCppProposalProvider:
             else {}
         )
         with self._client_for(model_profile).stream(
-            "POST", "/completion", json=request_payload, **request_options
+            "POST",
+            f"{instance_url.rstrip('/')}/completion",
+            json=request_payload,
+            **request_options,
         ) as response:
             response.raise_for_status()
             if "text/event-stream" not in response.headers.get("content-type", ""):

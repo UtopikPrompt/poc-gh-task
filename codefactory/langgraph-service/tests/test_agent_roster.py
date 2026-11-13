@@ -29,7 +29,11 @@ def _roster(prompt_suffix="v1"):
         for role, tool in ROLE_TO_TOOL.items()
     ]
     return AgentRoster.model_validate(
-        {"agents": agents, "assignments": {role: role for role in ROLE_TO_TOOL}}
+        {
+            "agents": agents,
+            "assignments": {role: role for role in ROLE_TO_TOOL},
+            "instance_assignments": {role: role for role in ROLE_TO_TOOL},
+        }
     )
 
 
@@ -40,6 +44,36 @@ def _roster(prompt_suffix="v1"):
 def test_agent_roster_rejects_unsupported_model_and_tool_profiles(field, value):
     roster = _roster().model_dump(mode="json")
     roster["agents"][0][field] = value
+
+    with pytest.raises(ValidationError):
+        AgentRoster.model_validate(roster)
+
+
+def test_agent_roster_allows_unassigned_instance_choices_and_preserves_profiles():
+    legacy_roster = _roster().model_dump(mode="json")
+    profiles = legacy_roster["agents"]
+    assignments = legacy_roster["assignments"]
+    del legacy_roster["instance_assignments"]
+
+    migrated_roster = {**legacy_roster, "instance_assignments": {}}
+    parsed = AgentRoster.model_validate(migrated_roster)
+
+    assert [agent.model_dump(mode="json") for agent in parsed.agents] == profiles
+    assert parsed.assignments == assignments
+    assert parsed.instance_assignments == {}
+
+
+def test_agent_roster_rejects_instance_assignments_for_unknown_roles():
+    roster = _roster().model_dump(mode="json")
+    roster["instance_assignments"]["unknown"] = "cpu"
+
+    with pytest.raises(ValidationError, match="unsupported role"):
+        AgentRoster.model_validate(roster)
+
+
+def test_agent_roster_rejects_invalid_instance_ids():
+    roster = _roster().model_dump(mode="json")
+    roster["instance_assignments"]["repair"] = "Invalid_ID"
 
     with pytest.raises(ValidationError):
         AgentRoster.model_validate(roster)
@@ -135,5 +169,6 @@ def test_postgres_roster_store_pins_task_snapshot_across_active_revision_changes
     assert first.revision == 1
     assert started["revision"] == 1
     assert started["profiles"]["context"]["prompt_content"] == "Follow the v1 profile."
+    assert started["instance_assignments"] == _roster("v1").instance_assignments
     assert resumed == started
     assert state["active_reads"] == active_reads
