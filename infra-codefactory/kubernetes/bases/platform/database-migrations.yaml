@@ -58,7 +58,7 @@ spec:
         imagePullPolicy: Always
         command: [ "sh", "-ec" ]
         args:
-        - cp /app/migrations/022_inference_context_without_profile_cap.sql /migrations/022_inference_context_without_profile_cap.sql && cp /app/migrations/023_inference_cpu_request.sql /migrations/023_inference_cpu_request.sql && cp /app/migrations/024_inference_unschedulable_memory.sql /migrations/024_inference_unschedulable_memory.sql && cp /app/migrations/025_agent_roster_instance_assignments.sql /migrations/025_agent_roster_instance_assignments.sql
+        - cp /app/migrations/022_inference_context_without_profile_cap.sql /migrations/022_inference_context_without_profile_cap.sql && cp /app/migrations/023_inference_cpu_request.sql /migrations/023_inference_cpu_request.sql && cp /app/migrations/024_inference_unschedulable_memory.sql /migrations/024_inference_unschedulable_memory.sql && cp /app/migrations/025_agent_roster_instance_assignments.sql /migrations/025_agent_roster_instance_assignments.sql && cp /app/migrations/026_bounded_inference_workload_retries.sql /migrations/026_bounded_inference_workload_retries.sql && cp /app/migrations/027_inference_context_size_cap.sql /migrations/027_inference_context_size_cap.sql && cp /app/migrations/028_model_download_crash_recovery.sql /migrations/028_model_download_crash_recovery.sql
         volumeMounts:
         - name: migrations
           mountPath: /migrations

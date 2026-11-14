@@ -321,6 +321,36 @@ def test_inference_download_and_metrics_contracts_are_registered_and_safe():
         "failed",
     ]
     assert "/api/inference-metrics" in portal_contract["paths"]
+    assert langgraph_contract["paths"][
+        "/internal/management/inference-model-downloads/active"
+    ]["get"]["security"] == [{"bearerAuth": []}]
+    internal_download_status = langgraph_contract["paths"][
+        "/internal/management/inference-model-downloads/{request_id}"
+    ]["get"]
+    assert any(
+        parameter["name"] == "requested_by"
+        and parameter["in"] == "query"
+        and parameter["required"]
+        for parameter in internal_download_status["parameters"]
+    )
+    assert portal_contract["paths"]["/api/inference-model-downloads/active"]["get"][
+        "security"
+    ] == [{"portalSession": []}]
+    assert langgraph_contract["components"]["schemas"]["RolloutStatus"]["enum"] == [
+        "not_requested",
+        "pending",
+        "rolling_out",
+        "ready",
+        "failed",
+    ]
+    workload_ack = langgraph_contract["components"]["schemas"][
+        "InferenceWorkloadAcknowledgeResponse"
+    ]
+    assert workload_ack["properties"]["status"]["enum"] == [
+        "succeeded",
+        "retrying",
+        "failed",
+    ]
     for schema_name in (
         "ModelDownloadRequest",
         "InferenceMetrics",
@@ -374,7 +404,7 @@ def test_inference_instance_lifecycle_contracts_are_on_instance_paths():
         context_schema = contract["components"]["schemas"][schema_name]
         Draft202012Validator.check_schema(context_schema)
         assert context_schema["properties"]["context_size"]["minimum"] == 512
-        assert context_schema["properties"]["context_size"]["maximum"] == 2147483647
+        assert context_schema["properties"]["context_size"]["maximum"] == 131072
     portal_capabilities = portal_contract["paths"]["/api/inference-capabilities"]["get"]
     assert portal_capabilities["security"] == [{"portalSession": []}]
     assert set(portal_contract["paths"]["/api/inference-models"]) == {"get"}
@@ -385,14 +415,115 @@ def test_inference_instance_lifecycle_contracts_are_on_instance_paths():
     assert "compute_type" not in portal_create["properties"]
     assert "threads" not in portal_create["required"]
     assert portal_create["properties"]["gpu_count"]["maximum"] == 32
-    assert portal_create["properties"]["instance_id"]["pattern"] == (
-        r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    assert portal_create["properties"]["context_size"]["maximum"] == 131072
+    assert portal_create["properties"]["instance_id"]["pattern"] == (r"^[a-z2-7]{10}$")
+    portal_create_validator = Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/InferenceInstanceCreatePayload",
+            "components": portal_contract["components"],
+        }
+    )
+    cpu_payload = {
+        "instance_id": "ab234567cd",
+        "gpu_count": 0,
+        "cpu_enabled": True,
+        "model_filename": "model.gguf",
+        "memory_request_gib": 8,
+        "context_size": 65536,
+    }
+    assert portal_create_validator.is_valid(cpu_payload)
+    assert not portal_create_validator.is_valid({**cpu_payload, "context_size": 65537})
+    gpu_payload = {**cpu_payload, "gpu_count": 1, "cpu_enabled": False}
+    assert portal_create_validator.is_valid({**gpu_payload, "context_size": 131072})
+    assert not portal_create_validator.is_valid({**gpu_payload, "context_size": 131073})
+    hybrid_payload = {
+        **cpu_payload,
+        "gpu_count": 1,
+        "threads": 3,
+        "context_size": 131072,
+    }
+    assert portal_create_validator.is_valid(hybrid_payload)
+    assert not portal_create_validator.is_valid(
+        {**hybrid_payload, "context_size": 131073}
     )
     assert (
         "Kubernetes selects physical devices"
         in portal_collection["post"]["description"]
     )
     langgraph_schemas = langgraph_contract["components"]["schemas"]
+    assert langgraph_schemas["RolloutStatus"]["enum"] == [
+        "not_requested",
+        "pending",
+        "rolling_out",
+        "ready",
+        "failed",
+    ]
+    langgraph_create_validator = Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/InferenceInstanceCreate",
+            "components": langgraph_contract["components"],
+        }
+    )
+    service_cpu_payload = {
+        **cpu_payload,
+        "created_by": "owner",
+    }
+    assert langgraph_create_validator.is_valid(service_cpu_payload)
+    assert not langgraph_create_validator.is_valid(
+        {**service_cpu_payload, "context_size": 65537}
+    )
+    assert langgraph_create_validator.is_valid(
+        {
+            **service_cpu_payload,
+            "gpu_count": 1,
+            "cpu_enabled": False,
+            "context_size": 131072,
+        }
+    )
+    assert langgraph_create_validator.is_valid(
+        {**service_cpu_payload, "gpu_count": 1, "threads": 3, "context_size": 131072}
+    )
+    assert not langgraph_create_validator.is_valid(
+        {**service_cpu_payload, "gpu_count": 1, "threads": 3, "context_size": 131073}
+    )
+    workload_event_validator = Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/InferenceWorkloadEvent",
+            "components": langgraph_contract["components"],
+        }
+    )
+    cpu_event = {
+        "event_id": "00000000-0000-0000-0000-000000000001",
+        "instance_id": "cpu",
+        "gpu_count": 0,
+        "cpu_enabled": True,
+        "operation": "ensure",
+        "model_filename": "model.gguf",
+        "memory_request_gib": 8,
+        "context_size": 65536,
+        "threads": 2,
+        "lease_token": "00000000-0000-0000-0000-000000000002",
+        "attempts": 1,
+    }
+    assert workload_event_validator.is_valid(cpu_event)
+    assert not workload_event_validator.is_valid({**cpu_event, "context_size": 65537})
+    assert langgraph_schemas["InferenceInstanceCreate"]["properties"]["instance_id"][
+        "pattern"
+    ] == (r"^[a-z2-7]{10}$")
+    assert (
+        langgraph_schemas["InferenceInstanceCreate"]["properties"]["context_size"][
+            "maximum"
+        ]
+        == 131072
+    )
+    assert any(
+        rule.get("then", {})
+        .get("properties", {})
+        .get("context_size", {})
+        .get("maximum")
+        == 65536
+        for rule in portal_create["allOf"]
+    )
     assert {"gpu_count", "cpu_enabled"} <= set(
         langgraph_schemas["InferenceInstanceCreate"]["required"]
     )

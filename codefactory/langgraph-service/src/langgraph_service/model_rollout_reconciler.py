@@ -55,8 +55,16 @@ class InferenceInsufficientCPUError(ReconcileError):
     """The scheduler could not place the inference Pod due to CPU availability."""
 
 
+class InferenceInsufficientGPUError(ReconcileError):
+    """The scheduler could not place the inference Pod due to GPU availability."""
+
+
 class InferenceInsufficientMemoryError(ReconcileError):
     """The scheduler could not place the inference Pod due to memory availability."""
+
+
+class InferenceTransientError(ReconcileError):
+    """The workload did not converge before its bounded controller deadline."""
 
 
 def _required_environment(name: str) -> str:
@@ -270,6 +278,12 @@ class ModelRolloutReconciler:
         try:
             event_id = str(UUID(str(event["event_id"])))
             lease_token = str(UUID(str(event["lease_token"])))
+        except (KeyError, TypeError, ValueError):
+            LOGGER.warning("workload event has invalid acknowledgment identifiers")
+            return None
+
+        failure_reason = None
+        try:
             instance_id = INFERENCE_INSTANCE_ADAPTER.validate_python(
                 event["instance_id"]
             )
@@ -289,41 +303,69 @@ class ModelRolloutReconciler:
                 threads=event["threads"],
             )
         except (KeyError, TypeError, ValueError):
+            failure_reason = "invalid_configuration"
             LOGGER.warning("workload event failed validation")
-            return None
 
-        succeeded = True
-        failure_reason = None
-        try:
-            if operation == "ensure":
-                self._ensure_workload(
-                    instance_id,
-                    filename,
-                    config.gpu_count,
-                    config.cpu_enabled,
-                    config.memory_request_gib,
-                    config.context_size,
-                    config.threads,
+        succeeded = failure_reason is None
+        if succeeded:
+            try:
+                if operation == "ensure":
+                    self._ensure_workload(
+                        instance_id,
+                        filename,
+                        config.gpu_count,
+                        config.cpu_enabled,
+                        config.memory_request_gib,
+                        config.context_size,
+                        config.threads,
+                    )
+                else:
+                    self._delete_workload(instance_id)
+            except InferenceContextMemoryError:
+                succeeded = False
+                failure_reason = "context_memory"
+                LOGGER.warning(
+                    "inference runtime could not allocate memory for its context"
                 )
-            else:
-                self._delete_workload(instance_id)
-        except InferenceContextMemoryError:
-            succeeded = False
-            failure_reason = "context_memory"
-            LOGGER.warning(
-                "inference runtime could not allocate memory for its context"
-            )
-        except InferenceInsufficientCPUError:
-            succeeded = False
-            failure_reason = "insufficient_cpu"
-            LOGGER.warning("inference workload could not be scheduled for CPU")
-        except InferenceInsufficientMemoryError:
-            succeeded = False
-            failure_reason = "insufficient_memory"
-            LOGGER.warning("inference workload could not be scheduled for memory")
-        except Exception:
-            succeeded = False
-            LOGGER.warning("inference workload could not be reconciled")
+            except InferenceInsufficientCPUError:
+                succeeded = False
+                failure_reason = "insufficient_cpu"
+                LOGGER.warning("inference workload could not be scheduled for CPU")
+            except InferenceInsufficientGPUError:
+                succeeded = False
+                failure_reason = "insufficient_gpu"
+                LOGGER.warning("inference workload could not be scheduled for GPU")
+            except InferenceInsufficientMemoryError:
+                succeeded = False
+                failure_reason = "insufficient_memory"
+                LOGGER.warning("inference workload could not be scheduled for memory")
+            except InferenceTransientError:
+                succeeded = False
+                failure_reason = "transient"
+                LOGGER.warning(
+                    "inference workload did not converge before its deadline"
+                )
+            except httpx.TimeoutException:
+                succeeded = False
+                failure_reason = "transient"
+                LOGGER.warning("inference workload controller request timed out")
+            except httpx.TransportError:
+                succeeded = False
+                failure_reason = "transient"
+                LOGGER.warning("inference workload controller request failed")
+            except httpx.HTTPStatusError as error:
+                succeeded = False
+                failure_reason = (
+                    "transient"
+                    if error.response.status_code in {408, 429}
+                    or error.response.status_code >= 500
+                    else "runtime_failure"
+                )
+                LOGGER.warning("inference workload controller returned an error")
+            except Exception:
+                succeeded = False
+                failure_reason = "runtime_failure"
+                LOGGER.warning("inference workload could not be reconciled")
 
         try:
             acknowledgment = {
@@ -339,7 +381,7 @@ class ModelRolloutReconciler:
             response.raise_for_status()
             body = response.json()
             status = body.get("status") if isinstance(body, dict) else None
-            if status not in {"succeeded", "retrying"}:
+            if status not in {"succeeded", "retrying", "failed"}:
                 raise ReconcileError("invalid workload acknowledgment response")
             return status
         except Exception:
@@ -662,13 +704,19 @@ class ModelRolloutReconciler:
                 raise InferenceInsufficientCPUError(
                     "inference Pod could not be scheduled for CPU"
                 )
+            if self._has_insufficient_gpu_failure(instance_id):
+                raise InferenceInsufficientGPUError(
+                    "inference Pod could not be scheduled for GPU"
+                )
             if self._has_insufficient_memory_failure(instance_id):
                 raise InferenceInsufficientMemoryError(
                     "inference Pod could not be scheduled for memory"
                 )
             remaining = deadline - self._monotonic()
             if remaining <= 0:
-                raise ReconcileError("inference Deployment did not become ready")
+                raise InferenceTransientError(
+                    "inference Deployment did not become ready"
+                )
             self._sleep(min(self._poll_seconds, remaining))
 
     def _has_insufficient_cpu_failure(self, instance_id: str) -> bool:
@@ -709,6 +757,51 @@ class ModelRolloutReconciler:
                     and isinstance(condition.get("message"), str)
                     and re.search(
                         r"\binsufficient cpu\b", condition["message"], re.IGNORECASE
+                    )
+                ):
+                    return True
+        return False
+
+    def _has_insufficient_gpu_failure(self, instance_id: str) -> bool:
+        try:
+            response = self._kubernetes.get(
+                self._resource_url("", "pods"),
+                params={
+                    "labelSelector": f"codefactory.io/inference-instance={instance_id}"
+                },
+            )
+            response.raise_for_status()
+            body = response.json()
+        except Exception:
+            return False
+        pods = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(pods, list):
+            return False
+        for pod in pods:
+            if not isinstance(pod, dict):
+                continue
+            metadata = pod.get("metadata")
+            labels = metadata.get("labels") if isinstance(metadata, dict) else None
+            if (
+                not isinstance(labels, dict)
+                or labels.get("codefactory.io/inference-instance") != instance_id
+            ):
+                continue
+            status = pod.get("status")
+            conditions = status.get("conditions") if isinstance(status, dict) else None
+            if not isinstance(conditions, list):
+                continue
+            for condition in conditions:
+                if (
+                    isinstance(condition, dict)
+                    and condition.get("type") == "PodScheduled"
+                    and condition.get("status") == "False"
+                    and condition.get("reason") == "Unschedulable"
+                    and isinstance(condition.get("message"), str)
+                    and re.search(
+                        r"\binsufficient\s+(?:\d+\s+)?(?:nvidia\.com/gpu|gpu)\b",
+                        condition["message"],
+                        re.IGNORECASE,
                     )
                 ):
                     return True
@@ -866,7 +959,9 @@ class ModelRolloutReconciler:
             while self._get_resource(url) is not None:
                 remaining = deadline - self._monotonic()
                 if remaining <= 0:
-                    raise ReconcileError("inference workload deletion timed out")
+                    raise InferenceTransientError(
+                        "inference workload deletion timed out"
+                    )
                 self._sleep(min(self._poll_seconds, remaining))
 
     def _deployment_url(self, instance_id: str) -> str:

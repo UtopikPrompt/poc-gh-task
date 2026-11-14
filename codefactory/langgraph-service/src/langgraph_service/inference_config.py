@@ -10,6 +10,10 @@ InferenceInstance = Annotated[
         pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
     ),
 ]
+NewInferenceInstanceId = Annotated[
+    str,
+    StringConstraints(pattern=r"^[a-z2-7]{10}$"),
+]
 DownloadStatus = Literal["queued", "downloading", "verifying", "ready", "failed"]
 RolloutStatus = Literal["not_requested", "pending", "rolling_out", "ready", "failed"]
 WorkloadStatus = Literal["provisioning", "ready", "deleting", "failed", "deleted"]
@@ -28,7 +32,7 @@ class InferenceInstanceConfig(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf$",
     )
     memory_request_gib: int = Field(default=8, strict=True, ge=1, le=128)
-    context_size: int = Field(default=1024, strict=True, ge=512, le=2147483647)
+    context_size: int = Field(default=1024, strict=True, ge=512, le=131072)
     threads: int | None = Field(default=None, strict=True, ge=1)
     rollout_status: RolloutStatus = "not_requested"
     rollout_request_id: str | None = None
@@ -50,6 +54,8 @@ class InferenceInstanceConfig(BaseModel):
     def validate_profile_limits(self) -> "InferenceInstanceConfig":
         if self.gpu_count == 0 and not self.cpu_enabled:
             raise ValueError("at least one compute resource must be selected")
+        if self.gpu_count == 0 and self.context_size > 65536:
+            raise ValueError("context size exceeds the CPU-only profile limit")
         if self.cpu_enabled != (self.threads is not None):
             raise ValueError("CPU threads must be configured only when CPU is enabled")
         if self.gpu_count > 0 and self.threads is not None and self.threads > 8:

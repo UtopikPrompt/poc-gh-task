@@ -15,7 +15,6 @@ const downloadStatus = document.getElementById('download-status');
 const toastRegion = document.getElementById('toast-region');
 const inferenceInstanceTemplate = document.getElementById('inference-instance-template');
 const inferenceInstanceCreateForm = document.getElementById('inference-instance-create-form');
-const newInferenceInstanceId = document.getElementById('new-inference-instance-id');
 const newInferenceGpuOptions = document.getElementById('new-inference-gpu-options');
 const newInferenceGpuToggle = document.getElementById('new-inference-gpu-toggle');
 const newInferenceGpuPanel = document.getElementById('new-inference-gpu-panel');
@@ -49,7 +48,6 @@ let canEditConfig = false;
 let savedTimeout = null;
 let canEditInference = false;
 let inferenceAccessLoaded = false;
-let inferenceInstanceIdManuallyEdited = false;
 let availableModelFilenames = [];
 let modelInventoryLoaded = false;
 let gpuCapabilitiesLoaded = false;
@@ -59,7 +57,22 @@ let inferenceMetrics = [];
 const inferenceInstanceForms = new Map();
 let modelDownloadFilenameManuallyEdited = false;
 const savedInferenceModels = {};
-let sharedDownload = { requestId: null, status: '', publicError: null };
+let sharedDownload = { requestId: null, modelFilename: '', status: '', publicError: null };
+let inferenceInstancesLoadPromise = null;
+let inferenceInstancesRequestVersion = 0;
+let inferenceInstancesRefreshQueued = false;
+let downloadStateVersion = 0;
+let downloadPollPromise = null;
+let inferenceMetricsLoadPromise = null;
+let inferenceMetricsRequestVersion = 0;
+let inferenceMetricsRefreshQueued = false;
+let inferenceMetricsPollTimer = null;
+let inferenceDownloadsPollTimer = null;
+let inferenceMetricsPollFailures = 0;
+let inferenceDownloadsPollFailures = 0;
+const INFERENCE_METRICS_REFRESH_MS = 15000;
+const INFERENCE_DOWNLOAD_REFRESH_MS = 3000;
+const INFERENCE_POLL_MAX_BACKOFF_MS = 60000;
 let rosterDraft = null;
 let rosterDirty = false;
 let availableRosterInstances = [];
@@ -171,7 +184,7 @@ function updateInferenceContextState(form) {
     const button = form.querySelector('.apply-context-size');
     const status = form.querySelector('.context-size-status');
     const savedValue = Number(form.dataset.contextSize);
-    const maximum = 2147483647;
+    const maximum = Number(form.dataset.gpuCount) > 0 ? 131072 : 65536;
     const value = Number(input.value);
     const unchanged = value === savedValue;
     const workloadStatus = form.dataset.workloadStatus || 'provisioning';
@@ -232,8 +245,6 @@ function updateInferenceDeleteState(form) {
 }
 
 function updateInferenceCreateState() {
-    const instanceId = newInferenceInstanceId.value;
-    const validId = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(instanceId);
     const availableModel = availableModelFilenames.includes(newInferenceModel.value);
     const gpuCount = newInferenceGpuOptions.querySelectorAll('input:checked').length;
     const cpuEnabled = newInferenceCpuEnabled.checked;
@@ -241,7 +252,8 @@ function updateInferenceCreateState() {
     const threads = Number(newInferenceThreads.value);
     const memoryRequestGiB = Number(newInferenceMemoryRequest.value);
     const validComputeOptions = gpuCount > 0 || cpuEnabled;
-    const maximumContextSize = 2147483647;
+    const maximumContextSize = gpuCount > 0 ? 131072 : 65536;
+    newInferenceContextSize.max = String(maximumContextSize);
     let reason = '';
     if (!inferenceAccessLoaded) {
         reason = 'Inference permissions are loading or unavailable; reload the page to retry.';
@@ -251,10 +263,6 @@ function updateInferenceCreateState() {
         reason = 'Shared model availability is unavailable; reload the model catalog before creating a workload.';
     } else if (!gpuCapabilitiesLoaded && gpuCount > 0) {
         reason = 'GPU capacity is loading or unavailable; retry before creating a workload.';
-    } else if (!validId) {
-        reason = 'Enter a lowercase instance ID using letters, numbers, and internal hyphens (up to 63 characters).';
-    } else if (Object.hasOwn(savedInferenceModels, instanceId)) {
-        reason = 'That instance ID already exists; choose a different ID.';
     } else if (!availableModel) {
         reason = 'Select a model available in shared storage.';
     } else if (gpuCapabilitiesLoaded && gpuCount === 0 && !cpuEnabled) {
@@ -277,42 +285,16 @@ function updateInferenceCreateState() {
     newInferenceCreateStatus.dataset.state = reason ? 'info' : 'ready';
 }
 
-function suggestInferenceInstanceId() {
-    if (inferenceInstanceIdManuallyEdited) return;
+function generateInferenceInstanceId() {
+    let candidate;
+    do {
+        const randomBytes = crypto.getRandomValues(new Uint8Array(10));
+        candidate = Array.from(randomBytes, (byte) => (
+            'abcdefghijklmnopqrstuvwxyz234567'[byte & 31]
+        )).join('');
+    } while (Object.hasOwn(savedInferenceModels, candidate));
 
-    const gpuCount = newInferenceGpuOptions.querySelectorAll('input:checked').length;
-    const cpuEnabled = newInferenceCpuEnabled.checked;
-    if ((!gpuCount && !cpuEnabled) || !newInferenceModel.value) {
-        newInferenceInstanceId.value = '';
-        updateInferenceCreateState();
-        return;
-    }
-
-    const resourceParts = gpuCount ? [`gpu-${gpuCount}`] : [];
-    if (cpuEnabled) {
-        const threads = Number(newInferenceThreads.value);
-        resourceParts.push(Number.isInteger(threads) && threads > 0 ? `cpu-${threads}t` : 'cpu-threads');
-    }
-    const contextSize = /^\d+$/.test(newInferenceContextSize.value)
-        ? newInferenceContextSize.value
-        : 'custom';
-    const modelSlug = newInferenceModel.value.replace(/\.gguf$/i, '').toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'model';
-    const baseId = [...resourceParts, `ctx-${contextSize}`, modelSlug]
-        .join('-').slice(0, 63).replace(/-+$/g, '');
-    const candidateForSuffix = (suffix = '') => {
-        const suffixPart = suffix ? `-${suffix}` : '';
-        const availableLength = 63 - suffixPart.length;
-        const truncatedBase = baseId.slice(0, availableLength).replace(/-+$/g, '');
-        return `${truncatedBase}${suffixPart}`;
-    };
-
-    let candidate = candidateForSuffix();
-    for (let suffix = 2; Object.hasOwn(savedInferenceModels, candidate); suffix += 1) {
-        candidate = candidateForSuffix(String(suffix));
-    }
-    newInferenceInstanceId.value = candidate;
-    updateInferenceCreateState();
+    return candidate;
 }
 
 function updateInferenceComputeControls() {
@@ -324,7 +306,9 @@ function updateInferenceComputeControls() {
     });
     newInferenceCpuEnabled.disabled = !canEditInference;
     newInferenceGpuToggle.disabled = !canEditInference;
-    newInferenceContextSize.max = '2147483647';
+    newInferenceContextSize.max = String(
+        newInferenceGpuOptions.querySelectorAll('input:checked').length > 0 ? 131072 : 65536,
+    );
     if (gpuCount > 0) newInferenceThreads.max = '8';
     else newInferenceThreads.removeAttribute('max');
     newInferenceThreads.disabled = !canEditInference || !cpuEnabled;
@@ -335,7 +319,7 @@ function updateInferenceComputeControls() {
     newInferenceGpuToggle.textContent = gpuInputs.length
         ? `GPU resources: ${gpuCount} selected${cpuEnabled ? ', CPU selected' : ''}`
         : `CPU resources${cpuEnabled ? ': selected' : ''}`;
-    suggestInferenceInstanceId();
+    updateInferenceCreateState();
 }
 
 function setGpuSelectionOpen(open, restoreFocus = false) {
@@ -414,7 +398,9 @@ function showDownloadStatus(status, error = null) {
         : status === 'queued'
             ? 'Download queued; checksum metadata verified.'
             : status ? `Model download ${status}.` : 'No download requested.');
-    downloadStatus.textContent = message;
+    downloadStatus.textContent = sharedDownload.modelFilename
+        ? `${sharedDownload.modelFilename}: ${message}`
+        : message;
     updateModelDownloadButton();
 }
 
@@ -525,6 +511,9 @@ function syncInferenceInstanceForms(instances) {
         inferenceInstanceForms.set(instanceId, form);
         const { gpu_count: gpuCount, cpu_enabled: cpuEnabled } = instance.config;
         form.dataset.gpuCount = String(gpuCount);
+        form.dataset.cpuEnabled = String(cpuEnabled);
+        form.dataset.memoryRequestGiB = String(instance.config.memory_request_gib);
+        form.dataset.threads = String(instance.config.threads || '');
         form.dataset.contextSize = String(instance.config.context_size);
         if (form.dataset.contextDraft !== 'true') {
             form.elements.context_size.value = String(instance.config.context_size);
@@ -556,7 +545,6 @@ function renderModelCatalog() {
         : 'Shared model catalog is unavailable.', modelInventoryLoaded ? 'ready' : 'error');
     modelDownloadFilename.disabled = !canEditInference;
     modelDownloadUrl.disabled = !canEditInference;
-    newInferenceInstanceId.disabled = !canEditInference;
     updateInferenceComputeControls();
     newInferenceContextSize.disabled = !canEditInference;
     newInferenceModel.replaceChildren();
@@ -567,24 +555,44 @@ function renderModelCatalog() {
         newInferenceModel.append(option);
     }
     newInferenceModel.disabled = !canEditInference || !modelInventoryLoaded;
-    suggestInferenceInstanceId();
+    updateInferenceCreateState();
     updateModelDownloadButton();
 }
 
-async function loadInferenceInstances({ quiet = false } = {}) {
+function loadInferenceInstances(options = {}) {
+    if (inferenceInstancesLoadPromise) {
+        inferenceInstancesRefreshQueued = true;
+        inferenceInstancesRequestVersion += 1;
+        return inferenceInstancesLoadPromise.then(() => {
+            if (!inferenceInstancesRefreshQueued) return;
+            inferenceInstancesRefreshQueued = false;
+            return loadInferenceInstances(options);
+        });
+    }
+    const requestVersion = ++inferenceInstancesRequestVersion;
+    inferenceInstancesLoadPromise = loadInferenceInstancesOnce(options, requestVersion).finally(() => {
+        inferenceInstancesLoadPromise = null;
+    });
+    return inferenceInstancesLoadPromise;
+}
+
+async function loadInferenceInstancesOnce({ quiet = false } = {}, requestVersion) {
     if (!quiet) setStatus(inferenceMessage, 'Loading models...', 'loading');
     try {
         const modelsResponse = await fetch('/api/inference-models', {
             cache: 'no-store', headers: { Accept: 'application/json' },
         });
+        if (requestVersion !== inferenceInstancesRequestVersion) return false;
         if (!modelsResponse.ok) throw new Error('unavailable');
         const modelsRecord = await modelsResponse.json();
+        if (requestVersion !== inferenceInstancesRequestVersion) return false;
         if (!Array.isArray(modelsRecord.models) || modelsRecord.models.some((name) => typeof name !== 'string')) {
             throw new Error('unavailable');
         }
         availableModelFilenames = modelsRecord.models;
         modelInventoryLoaded = true;
     } catch {
+        if (requestVersion !== inferenceInstancesRequestVersion) return false;
         availableModelFilenames = [];
         modelInventoryLoaded = false;
     }
@@ -593,8 +601,10 @@ async function loadInferenceInstances({ quiet = false } = {}) {
         const response = await fetch('/api/inference-instances', {
             cache: 'no-store', headers: { Accept: 'application/json' },
         });
+        if (requestVersion !== inferenceInstancesRequestVersion) return false;
         if (!response.ok) throw new Error('unavailable');
         const record = await response.json();
+        if (requestVersion !== inferenceInstancesRequestVersion) return false;
         canEditInference = record.can_edit === true && record.preview !== true;
         inferenceAccessLoaded = true;
         renderModelCatalog();
@@ -626,14 +636,16 @@ async function loadInferenceInstances({ quiet = false } = {}) {
             updateModelDownloadButton();
         }
         renderInferenceMetrics(inferenceMetrics);
-        suggestInferenceInstanceId();
+        updateInferenceCreateState();
         if (!quiet) setStatus(inferenceMessage, !modelInventoryLoaded
             ? 'Model availability is unavailable; selections are read-only.'
             : record.preview ? 'Local preview; live backend data is read-only.'
                 : canEditInference ? 'Organization owner access verified.'
                     : 'Organization owner access is required to save changes.',
             modelInventoryLoaded ? 'ready' : 'error');
+        return modelInventoryLoaded;
     } catch {
+        if (requestVersion !== inferenceInstancesRequestVersion) return false;
         canEditInference = false;
         for (const form of inferenceInstanceForms.values()) {
             form.elements.model_filename.disabled = true;
@@ -644,7 +656,6 @@ async function loadInferenceInstances({ quiet = false } = {}) {
         }
         modelDownloadFilename.disabled = true;
         modelDownloadUrl.disabled = true;
-        newInferenceInstanceId.disabled = true;
         newInferenceCpuEnabled.disabled = true;
         newInferenceGpuOptions.querySelectorAll('input').forEach((input) => { input.disabled = true; });
         newInferenceContextSize.disabled = true;
@@ -654,6 +665,7 @@ async function loadInferenceInstances({ quiet = false } = {}) {
         createInferenceInstanceButton.disabled = true;
         updateModelDownloadButton();
         setStatus(inferenceMessage, 'Inference configuration is unavailable.', 'error');
+        return false;
     }
 }
 
@@ -685,6 +697,7 @@ async function loadInferenceCapabilities() {
 async function createInferenceInstance(event) {
     event.preventDefault();
     if (!inferenceInstanceCreateForm.reportValidity()) return;
+    const instanceId = generateInferenceInstanceId();
     createInferenceInstanceButton.disabled = true;
     setStatus(inferenceMessage, 'Creating inference workload...', 'loading');
     try {
@@ -693,7 +706,7 @@ async function createInferenceInstance(event) {
             method: 'POST',
             headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                instance_id: newInferenceInstanceId.value,
+                instance_id: instanceId,
                 gpu_count: gpuCount,
                 cpu_enabled: newInferenceCpuEnabled.checked,
                 model_filename: newInferenceModel.value,
@@ -709,8 +722,6 @@ async function createInferenceInstance(event) {
         const record = await response.json();
         setStatus(inferenceMessage, `${record.config.instance_id} workload provisioning started.`, 'success');
         showToast(`${record.config.instance_id} workload provisioning started.`, 'success');
-        newInferenceInstanceId.value = '';
-        inferenceInstanceIdManuallyEdited = false;
         updateInferenceComputeControls();
         await loadInferenceInstances({ quiet: true });
         await loadInferenceMetrics();
@@ -718,12 +729,12 @@ async function createInferenceInstance(event) {
         const duplicate = error.message === 'conflict';
         const rejected = error.message === 'rejected';
         setStatus(inferenceMessage, duplicate
-            ? 'That inference instance ID already exists.'
+            ? 'That generated instance ID was already in use. Retry to generate another.'
             : rejected
                 ? 'Inference request was rejected; reload capacity and check the RAM request before retrying.'
                 : 'Inference configuration could not be created.', 'error');
         showToast(duplicate
-            ? 'That inference instance ID already exists.'
+            ? 'That generated instance ID was already in use. Retry to generate another.'
             : rejected
                 ? 'Inference request was rejected; reload capacity and check the RAM request before retrying.'
                 : 'Inference configuration could not be created.', 'error');
@@ -832,12 +843,56 @@ async function saveInferenceContext(form) {
     updateInferenceContextState(form);
 }
 
+async function restoreActiveModelDownload() {
+    if (!canEditInference) return;
+    const requestVersion = ++downloadStateVersion;
+    try {
+        const response = await fetch('/api/inference-model-downloads/active', {
+            cache: 'no-store', headers: { Accept: 'application/json' },
+        });
+        if (!response.ok) throw new Error('unavailable');
+        let record = await response.json();
+        if (!record.request) {
+            const failedResponse = await fetch('/api/inference-model-downloads/latest-failed', {
+                cache: 'no-store', headers: { Accept: 'application/json' },
+            });
+            if (!failedResponse.ok) throw new Error('unavailable');
+            record = await failedResponse.json();
+        }
+        if (requestVersion !== downloadStateVersion) return;
+        if (!record.request) {
+            sharedDownload = { requestId: null, modelFilename: '', status: '', publicError: null };
+            showDownloadStatus('');
+            return;
+        }
+        sharedDownload = {
+            requestId: record.request.request_id,
+            modelFilename: record.request.model_filename,
+            status: record.request.status,
+            publicError: record.request.public_error,
+        };
+        showDownloadStatus(sharedDownload.status, sharedDownload.publicError);
+    } catch {
+        if (requestVersion === downloadStateVersion) {
+            showDownloadStatus('', 'Active model download status is unavailable.');
+        }
+    } finally {
+        scheduleInferenceDownloadsPoll(0);
+    }
+}
+
 async function requestInferenceModelDownload(event) {
     event.preventDefault();
     if (!modelDownloadForm.reportValidity()) return;
+    const requestVersion = ++downloadStateVersion;
     const button = modelDownloadForm.querySelector('.download-model');
     button.disabled = true;
-    sharedDownload = { requestId: null, status: 'resolving', publicError: null };
+    sharedDownload = {
+        requestId: null,
+        modelFilename: modelDownloadFilename.value,
+        status: 'resolving',
+        publicError: null,
+    };
     showDownloadStatus('resolving');
     try {
         const response = await fetch('/api/inference-model-downloads', {
@@ -852,8 +907,10 @@ async function requestInferenceModelDownload(event) {
         if (response.status === 422) throw new Error('Hugging Face file could not be verified. Check the URL and try again.');
         if (!response.ok) throw new Error('Model download request was rejected.');
         const record = await response.json();
+        if (requestVersion !== downloadStateVersion) return;
         sharedDownload = {
             requestId: record.request_id,
+            modelFilename: record.model_filename,
             status: record.status,
             publicError: record.public_error,
         };
@@ -862,8 +919,10 @@ async function requestInferenceModelDownload(event) {
         await loadInferenceInstances({ quiet: true });
         await pollInferenceDownloads();
     } catch (error) {
+        if (requestVersion !== downloadStateVersion) return;
         sharedDownload = {
             requestId: null,
+            modelFilename: modelDownloadFilename.value,
             status: 'resolution_failed',
             publicError: error.message || 'Model download request failed.',
         };
@@ -872,41 +931,56 @@ async function requestInferenceModelDownload(event) {
     }
 }
 
-async function pollInferenceDownloads() {
-    let downloadBecameTerminal = false;
+function pollInferenceDownloads() {
+    if (downloadPollPromise) return downloadPollPromise;
+    const requestVersion = downloadStateVersion;
     const download = sharedDownload;
-    if (download.requestId && ['queued', 'downloading', 'verifying'].includes(download.status)) {
-        try {
-            const response = await fetch(`/api/inference-model-downloads/${download.requestId}`, {
-                cache: 'no-store', headers: { Accept: 'application/json' },
-            });
-            if (!response.ok) throw new Error('unavailable');
-            const record = await response.json();
-            sharedDownload = {
-                requestId: record.request_id,
-                status: record.status,
-                publicError: record.public_error,
-            };
-            const terminal = !['queued', 'downloading', 'verifying'].includes(record.status);
-            downloadBecameTerminal ||= terminal;
-            if (terminal) {
-                showToast(record.status === 'ready'
-                    ? 'Model download completed and is available in shared storage.'
-                    : record.public_error || `Model download ${record.status}.`,
-                    record.status === 'ready' ? 'success' : 'error');
+    const poll = async () => {
+        let downloadBecameTerminal = false;
+        if (download.requestId && ['queued', 'downloading', 'verifying'].includes(download.status)) {
+            try {
+                const response = await fetch(`/api/inference-model-downloads/${download.requestId}`, {
+                    cache: 'no-store', headers: { Accept: 'application/json' },
+                });
+                if (!response.ok) throw new Error('unavailable');
+                const record = await response.json();
+                if (requestVersion !== downloadStateVersion || record.request_id !== download.requestId) {
+                    return true;
+                }
+                sharedDownload = {
+                    requestId: record.request_id,
+                    modelFilename: record.model_filename,
+                    status: record.status,
+                    publicError: record.public_error,
+                };
+                downloadBecameTerminal = !['queued', 'downloading', 'verifying'].includes(record.status);
+                if (downloadBecameTerminal) {
+                    showToast(record.status === 'ready'
+                        ? 'Model download completed and is available in shared storage.'
+                        : record.public_error || `Model download ${record.status}.`,
+                        record.status === 'ready' ? 'success' : 'error');
+                }
+                showDownloadStatus(record.status, record.public_error);
+            } catch {
+                if (requestVersion === downloadStateVersion) {
+                    showDownloadStatus(download.status, 'Model download status is unavailable.');
+                }
+                return false;
             }
-            showDownloadStatus(record.status, record.public_error);
-        } catch {
-            showDownloadStatus(download.status, 'Model download status is unavailable.');
         }
-    }
-    const rolloutActive = [...inferenceInstanceForms.values()].some((form) =>
-        ['pending', 'rolling_out'].includes(form.dataset.rolloutStatus));
-    const workloadActive = [...inferenceInstanceForms.values()].some((form) =>
-        ['provisioning', 'deleting', 'failed'].includes(form.dataset.workloadStatus));
-    if (downloadBecameTerminal || rolloutActive || workloadActive) {
-        await loadInferenceInstances({ quiet: true });
-    }
+        const rolloutActive = [...inferenceInstanceForms.values()].some((form) =>
+            ['pending', 'rolling_out'].includes(form.dataset.rolloutStatus));
+        const workloadActive = [...inferenceInstanceForms.values()].some((form) =>
+            ['provisioning', 'deleting'].includes(form.dataset.workloadStatus));
+        if (downloadBecameTerminal || rolloutActive || workloadActive) {
+            if (!await loadInferenceInstances({ quiet: true })) return false;
+        }
+        return true;
+    };
+    downloadPollPromise = poll().finally(() => {
+        downloadPollPromise = null;
+    });
+    return downloadPollPromise;
 }
 
 function formatMetric(metric, formatter) {
@@ -928,7 +1002,8 @@ function metricCell(row, value) {
 
 function setInferenceInstanceToggle(button, instanceId, expanded) {
     button.setAttribute('aria-expanded', String(expanded));
-    button.textContent = `${instanceId.toUpperCase()} (${expanded ? 'hide' : 'show'} details)`;
+    button.setAttribute('aria-label', `${instanceId}; ${expanded ? 'hide' : 'show'} instance details`);
+    button.textContent = instanceId.toUpperCase();
 }
 
 function renderInferenceMetrics(instances) {
@@ -943,7 +1018,7 @@ function renderInferenceMetrics(instances) {
     if (!instanceIds.length) {
         const row = document.createElement('tr');
         const cell = document.createElement('td');
-        cell.colSpan = 5;
+        cell.colSpan = 4;
         cell.textContent = 'Metrics unavailable.';
         row.append(cell);
         inferenceMetricsBody.append(row);
@@ -969,7 +1044,7 @@ function renderInferenceMetrics(instances) {
         detailsRow.id = detailsId;
         detailsRow.hidden = !expanded;
         const detailsCell = document.createElement('td');
-        detailsCell.colSpan = 5;
+        detailsCell.colSpan = 4;
         if (form) detailsCell.append(form);
         else detailsCell.textContent = 'Instance configuration is unavailable.';
         detailsRow.append(detailsCell);
@@ -982,55 +1057,143 @@ function renderInferenceMetrics(instances) {
         statusCell.className = 'inference-status-cell';
         const workloadStatus = form?.dataset.workloadStatus || 'unavailable';
         const rolloutStatus = form?.dataset.rolloutStatus || 'unavailable';
-        const workloadLine = document.createElement('p');
-        workloadLine.className = 'workload-status';
-        workloadLine.setAttribute('role', 'status');
-        workloadLine.setAttribute('aria-live', 'polite');
-        workloadLine.textContent = form?.dataset.workloadError
-            ? `Workload failed: ${form.dataset.workloadError}`
-            : `Workload ${workloadStatus.replaceAll('_', ' ')}`;
-        workloadLine.dataset.state = workloadStatus === 'failed' || form?.dataset.workloadError
-            ? 'error'
-            : ['provisioning', 'deleting'].includes(workloadStatus) ? 'loading'
-                : workloadStatus === 'ready' ? 'success' : 'info';
-        const rolloutLine = document.createElement('p');
-        rolloutLine.className = 'rollout-status';
-        rolloutLine.setAttribute('role', 'status');
-        rolloutLine.setAttribute('aria-live', 'polite');
-        rolloutLine.textContent = form?.dataset.rolloutError
-            ? `Model rollout failed: ${form.dataset.rolloutError}`
-            : `Model rollout ${rolloutStatus === 'not_requested' ? 'not requested' : rolloutStatus.replaceAll('_', ' ')}`;
-        rolloutLine.dataset.state = rolloutStatus === 'failed' || form?.dataset.rolloutError
-            ? 'error'
-            : ['pending', 'rolling_out'].includes(rolloutStatus) ? 'loading'
-                : rolloutStatus === 'ready' ? 'success' : 'info';
-        statusCell.append(workloadLine, rolloutLine);
         row.append(statusCell);
-        const cpu = formatMetric(instance?.cpu_utilization_percent, (value) => `${value.toFixed(1)}%`);
-        const gpu = formatMetric(instance?.gpu_utilization_percent, (value) => `${value.toFixed(1)}%`);
-        metricCell(row, `CPU: ${cpu} | GPU: ${gpu}`);
         const ram = formatMetric(instance?.ram_used_bytes, formatBytes);
         const used = formatMetric(instance?.vram_used_bytes, formatBytes);
         const total = formatMetric(instance?.vram_total_bytes, formatBytes);
-        metricCell(row, `RAM: ${ram} | VRAM used: ${used}; total: ${total}`);
-        metricCell(row, instance?.sampled_at ? new Date(instance.sampled_at).toLocaleString() : 'Unavailable');
+        const hasGpu = Number(form?.dataset.gpuCount || 0) > 0;
+        const cpuEnabled = form?.dataset.cpuEnabled === 'true';
+        const requestedResources = [
+            hasGpu ? `${form.dataset.gpuCount} GPU${Number(form.dataset.gpuCount) === 1 ? '' : 's'}` : '',
+            cpuEnabled ? `${form.dataset.threads || 'Unknown'} CPU threads` : '',
+            `RAM request: ${form?.dataset.memoryRequestGiB || 'Unknown'} GiB`,
+        ].filter(Boolean).join(' | ');
+        metricCell(row, requestedResources);
+        metricCell(row, hasGpu ? `RAM: ${ram} | VRAM: ${used} / ${total}` : `RAM: ${ram}`);
+        const workloadDetail = form?.dataset.workloadError
+            ? `Workload failed: ${form.dataset.workloadError}`
+            : `Workload ${workloadStatus.replaceAll('_', ' ')}`;
+        const rolloutDetail = form?.dataset.rolloutError
+            ? `Model rollout failed: ${form.dataset.rolloutError}`
+            : `Model rollout ${rolloutStatus === 'not_requested' ? 'not requested' : rolloutStatus.replaceAll('_', ' ')}`;
+        const statusState = workloadStatus === 'failed' || rolloutStatus === 'failed'
+            || form?.dataset.workloadError || form?.dataset.rolloutError
+            ? 'error'
+            : ['provisioning', 'deleting'].includes(workloadStatus)
+                || ['pending', 'rolling_out'].includes(rolloutStatus) ? 'loading'
+                : workloadStatus === 'ready' ? 'success' : 'info';
+        const statusIndicator = document.createElement('span');
+        statusIndicator.className = 'inference-status-indicator';
+        statusIndicator.dataset.state = statusState;
+        const statusText = `${workloadDetail}. ${rolloutDetail}.`;
+        const statusDetails = document.createElement('details');
+        statusDetails.className = 'inference-status-details';
+        const statusSummary = document.createElement('summary');
+        statusSummary.title = statusText;
+        statusSummary.setAttribute('aria-label', `${statusText} Activate for details`);
+        statusSummary.append(statusIndicator);
+        const statusDetail = document.createElement('span');
+        statusDetail.className = 'inference-status-detail';
+        statusDetail.textContent = statusText;
+        statusDetails.append(statusSummary, statusDetail);
+        statusCell.append(statusDetails);
         inferenceMetricsBody.append(row, detailsRow);
     }
 }
 
-async function loadInferenceMetrics() {
-    try {
-        const response = await fetch('/api/inference-metrics', {
-            cache: 'no-store', headers: { Accept: 'application/json' },
+function loadInferenceMetrics() {
+    if (inferenceMetricsLoadPromise) {
+        inferenceMetricsRefreshQueued = true;
+        inferenceMetricsRequestVersion += 1;
+        return inferenceMetricsLoadPromise.then(() => {
+            if (!inferenceMetricsRefreshQueued) return false;
+            inferenceMetricsRefreshQueued = false;
+            return loadInferenceMetrics();
         });
-        if (!response.ok) throw new Error('unavailable');
-        const record = await response.json();
-        renderInferenceMetrics(record.instances);
-        setStatus(inferenceMetricsMessage, 'Metrics refreshed.', 'ready');
-    } catch {
-        renderInferenceMetrics([]);
-        setStatus(inferenceMetricsMessage, 'Inference metrics are unavailable.', 'error');
     }
+    const requestVersion = ++inferenceMetricsRequestVersion;
+    const load = async () => {
+        try {
+            const response = await fetch('/api/inference-metrics', {
+                cache: 'no-store', headers: { Accept: 'application/json' },
+            });
+            if (!response.ok) throw new Error('unavailable');
+            const record = await response.json();
+            if (requestVersion !== inferenceMetricsRequestVersion) return false;
+            renderInferenceMetrics(record.instances);
+            setStatus(inferenceMetricsMessage, 'Metrics refreshed.', 'ready');
+            return true;
+        } catch {
+            if (requestVersion === inferenceMetricsRequestVersion) {
+                renderInferenceMetrics([]);
+                setStatus(inferenceMetricsMessage, 'Inference metrics are unavailable.', 'error');
+            }
+            return false;
+        }
+    };
+    inferenceMetricsLoadPromise = load().finally(() => {
+        inferenceMetricsLoadPromise = null;
+    });
+    return inferenceMetricsLoadPromise;
+}
+
+function pollBackoff(baseDelay, failures) {
+    return Math.min(baseDelay * (2 ** Math.max(0, failures - 1)), INFERENCE_POLL_MAX_BACKOFF_MS);
+}
+
+function scheduleInferenceMetricsPoll(delay) {
+    window.clearTimeout(inferenceMetricsPollTimer);
+    if (document.hidden) return;
+    inferenceMetricsPollTimer = window.setTimeout(runInferenceMetricsPoll, delay);
+}
+
+function scheduleInferenceDownloadsPoll(delay) {
+    window.clearTimeout(inferenceDownloadsPollTimer);
+    if (document.hidden) return;
+    inferenceDownloadsPollTimer = window.setTimeout(runInferenceDownloadsPoll, delay);
+}
+
+async function runInferenceMetricsPoll() {
+    if (document.hidden) return;
+    if (await loadInferenceMetrics()) {
+        inferenceMetricsPollFailures = 0;
+        scheduleInferenceMetricsPoll(INFERENCE_METRICS_REFRESH_MS);
+    } else {
+        inferenceMetricsPollFailures += 1;
+        scheduleInferenceMetricsPoll(
+            pollBackoff(INFERENCE_METRICS_REFRESH_MS, inferenceMetricsPollFailures),
+        );
+    }
+}
+
+async function runInferenceDownloadsPoll() {
+    if (document.hidden) return;
+    if (await pollInferenceDownloads()) {
+        inferenceDownloadsPollFailures = 0;
+        const active = ['resolving', 'queued', 'downloading', 'verifying'].includes(sharedDownload.status);
+        scheduleInferenceDownloadsPoll(active
+            ? INFERENCE_DOWNLOAD_REFRESH_MS
+            : INFERENCE_METRICS_REFRESH_MS);
+    } else {
+        inferenceDownloadsPollFailures += 1;
+        scheduleInferenceDownloadsPoll(
+            pollBackoff(INFERENCE_DOWNLOAD_REFRESH_MS, inferenceDownloadsPollFailures),
+        );
+    }
+}
+
+function handleInferenceVisibilityChange() {
+    window.clearTimeout(inferenceMetricsPollTimer);
+    window.clearTimeout(inferenceDownloadsPollTimer);
+    if (!document.hidden) {
+        scheduleInferenceMetricsPoll(0);
+        scheduleInferenceDownloadsPoll(0);
+    }
+}
+
+function startInferencePolling() {
+    document.addEventListener('visibilitychange', handleInferenceVisibilityChange);
+    scheduleInferenceMetricsPoll(0);
 }
 
 function makeField(labelText, control, className = '') {
@@ -1444,14 +1607,10 @@ if (inferenceInstanceCreateForm) {
         if (!newInferenceGpuSelection.contains(event.target)) setGpuSelectionOpen(false);
     });
     document.addEventListener('keydown', handleGpuSelectionKeydown);
-    newInferenceInstanceId.addEventListener('input', () => {
-        inferenceInstanceIdManuallyEdited = true;
-        updateInferenceCreateState();
-    });
     newInferenceCpuEnabled.addEventListener('change', updateInferenceComputeControls);
-    newInferenceModel.addEventListener('change', suggestInferenceInstanceId);
-    newInferenceContextSize.addEventListener('input', suggestInferenceInstanceId);
-    newInferenceThreads.addEventListener('input', suggestInferenceInstanceId);
+    newInferenceModel.addEventListener('change', updateInferenceCreateState);
+    newInferenceContextSize.addEventListener('input', updateInferenceCreateState);
+    newInferenceThreads.addEventListener('input', updateInferenceCreateState);
     newInferenceMemoryRequest.addEventListener('input', updateInferenceCreateState);
     modelDownloadForm.addEventListener('submit', requestInferenceModelDownload);
     modelDownloadFilename.addEventListener('input', () => {
@@ -1459,9 +1618,9 @@ if (inferenceInstanceCreateForm) {
         updateModelDownloadButton();
     });
     modelDownloadUrl.addEventListener('input', suggestModelFilenameFromUrl);
-    loadInferenceInstances();
+    loadInferenceInstances().then(() => {
+        if (canEditInference) restoreActiveModelDownload();
+    });
     loadInferenceCapabilities();
-    loadInferenceMetrics();
-    window.setInterval(pollInferenceDownloads, 3000);
-    window.setInterval(loadInferenceMetrics, 15000);
+    startInferencePolling();
 }

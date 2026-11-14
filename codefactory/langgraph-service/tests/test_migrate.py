@@ -9,6 +9,7 @@ from langgraph_service.storage.migrate import (
     INFERENCE_UNSCHEDULABLE_MEMORY_MIGRATION_FILES,
     AGENT_ROSTER_INSTANCE_ASSIGNMENTS_MIGRATION_FILES,
     INFERENCE_CONTEXT_SIZE_MIGRATION_FILES,
+    INFERENCE_CONTEXT_STATUS_MIGRATION_FILES,
     INFERENCE_MEMORY_REQUEST_MIGRATION_FILES,
     INFERENCE_RESOURCE_SELECTION_MIGRATION_FILES,
     GLOBAL_MODEL_DOWNLOADS_MIGRATION_FILES,
@@ -16,7 +17,9 @@ from langgraph_service.storage.migrate import (
     INFERENCE_MODEL_APPLY_MIGRATION_FILES,
     INFERENCE_WORKLOAD_LIFECYCLE_SETUP_MIGRATION_FILES,
     INFERENCE_WORKLOAD_LIFECYCLE_MIGRATION_FILES,
+    INFERENCE_WORKLOAD_RETRIES_MIGRATION_FILES,
     INCREMENTAL_MIGRATION_FILES,
+    DEV_MIGRATION_PROFILE_FILES,
     MIGRATION_FILES,
     MULTIPLE_INFERENCE_INSTANCES_MIGRATION_FILES,
     _apply_migrations,
@@ -146,16 +149,55 @@ def test_cpu_request_migration_removes_only_cpu_profile_thread_cap():
     assert "Insufficient CPU is available on eligible nodes." in migration
 
 
-def test_context_migration_keeps_only_the_positive_minimum():
+def test_context_and_rollout_contract_migration_sets_current_limits():
     migration = (
-        Path(__file__).parents[1]
-        / "migrations"
-        / "022_inference_context_without_profile_cap.sql"
+        Path(__file__).parents[1] / "migrations" / "027_inference_context_size_cap.sql"
     ).read_text(encoding="utf-8")
 
     assert "DROP CONSTRAINT inference_instance_context_size_check" in migration
-    assert "CHECK (context_size >= 512)" in migration
-    assert "2147483647" not in migration
+    assert "context_size >= 512" in migration
+    assert "CASE WHEN gpu_count = 0 THEN 65536 ELSE 131072 END" in migration
+    assert (
+        "rollout_status IN ('not_requested', 'pending', 'rolling_out', 'ready', 'failed')"
+        in migration
+    )
+
+
+def test_retry_and_context_contract_migrations_are_registered():
+    assert INFERENCE_WORKLOAD_RETRIES_MIGRATION_FILES == (
+        "026_bounded_inference_workload_retries.sql",
+    )
+    assert INFERENCE_CONTEXT_STATUS_MIGRATION_FILES == (
+        "027_inference_context_size_cap.sql",
+    )
+    assert MIGRATION_FILES[-3:] == (
+        "026_bounded_inference_workload_retries.sql",
+        "027_inference_context_size_cap.sql",
+        "028_model_download_crash_recovery.sql",
+    )
+
+
+def test_model_download_crash_recovery_migration_extends_public_errors():
+    migration = (
+        Path(__file__).parents[1]
+        / "migrations"
+        / "028_model_download_crash_recovery.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "inference_model_download_request_public_error_check" in migration
+    assert "after 5 worker attempts" in migration
+
+
+def test_workload_retry_migration_allows_only_bounded_terminal_queue_states():
+    migration = (
+        Path(__file__).parents[1]
+        / "migrations"
+        / "026_bounded_inference_workload_retries.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "status IN ('pending', 'leased', 'succeeded', 'failed')" in migration
+    assert "completed_lease_token IS NULL" in migration
+    assert "after 5 attempts" in migration
 
 
 def test_resource_selection_migration_preserves_existing_compute_settings():
@@ -263,7 +305,7 @@ def test_agent_repair_request_migration_follows_feedback_reply_migration():
 
 
 def test_inference_instance_and_rollout_migrations_are_registered_in_order():
-    assert MIGRATION_FILES[-18:] == (
+    assert MIGRATION_FILES[-21:] == (
         "008_langgraph_model_profile.sql",
         "009_inference_instance_config.sql",
         "010_inference_model_downloads.sql",
@@ -282,6 +324,9 @@ def test_inference_instance_and_rollout_migrations_are_registered_in_order():
         "023_inference_cpu_request.sql",
         "024_inference_unschedulable_memory.sql",
         "025_agent_roster_instance_assignments.sql",
+        "026_bounded_inference_workload_retries.sql",
+        "027_inference_context_size_cap.sql",
+        "028_model_download_crash_recovery.sql",
     )
 
 
@@ -301,6 +346,38 @@ def test_agent_roster_profile_selects_only_migration_025(tmp_path):
         tuple(path.name for path in _migration_files("agent-roster-025", directory))
         == AGENT_ROSTER_INSTANCE_ASSIGNMENTS_MIGRATION_FILES
     )
+
+
+def test_dev_profile_selects_migrations_025_through_028_in_order(tmp_path):
+    directory = _migration_directory(tmp_path, MIGRATION_FILES)
+
+    assert DEV_MIGRATION_PROFILE_FILES == (
+        "025_agent_roster_instance_assignments.sql",
+        "026_bounded_inference_workload_retries.sql",
+        "027_inference_context_size_cap.sql",
+        "028_model_download_crash_recovery.sql",
+    )
+    assert tuple(path.name for path in _migration_files("dev-025-028", directory)) == (
+        DEV_MIGRATION_PROFILE_FILES
+    )
+
+
+def test_workload_retry_migration_can_be_reapplied_after_a_later_failure():
+    migration = (
+        Path(__file__).parents[1]
+        / "migrations"
+        / "026_bounded_inference_workload_retries.sql"
+    ).read_text(encoding="utf-8")
+
+    assert (
+        "DROP CONSTRAINT IF EXISTS inference_workload_outbox_status_check" in migration
+    )
+    assert "DROP CONSTRAINT IF EXISTS inference_workload_outbox_check" in migration
+    assert (
+        "DROP CONSTRAINT IF EXISTS inference_workload_outbox_lease_state_check"
+        in migration
+    )
+    assert "ADD CONSTRAINT inference_workload_outbox_lease_state_check" in migration
 
 
 def test_agent_roster_migration_only_adds_a_missing_empty_instance_map():

@@ -51,6 +51,10 @@ InferenceInstanceId = Annotated[
         pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
     ),
 ]
+NewInferenceInstanceId = Annotated[
+    str,
+    StringConstraints(pattern=r"^[a-z2-7]{10}$"),
+]
 
 
 class AgentConfigPayload(BaseModel):
@@ -81,15 +85,15 @@ class InferenceInstancePayload(BaseModel):
 class InferenceInstanceContextPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    context_size: int = Field(strict=True, ge=512, le=131072)
 
 
 class InferenceInstanceCreatePayload(InferenceInstancePayload):
-    instance_id: InferenceInstanceId
+    instance_id: NewInferenceInstanceId
     gpu_count: int = Field(strict=True, ge=0, le=32)
     cpu_enabled: bool
     memory_request_gib: int | None = Field(default=None, strict=True, ge=1, le=128)
-    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    context_size: int = Field(strict=True, ge=512, le=131072)
     threads: int | None = Field(default=None, strict=True, ge=1)
 
     @model_validator(mode="before")
@@ -109,6 +113,8 @@ class InferenceInstanceCreatePayload(InferenceInstancePayload):
     def validate_profile_limits(self) -> "InferenceInstanceCreatePayload":
         if self.gpu_count == 0 and not self.cpu_enabled:
             raise ValueError("at least one compute resource must be selected")
+        if self.gpu_count == 0 and self.context_size > 65536:
+            raise ValueError("context size exceeds the CPU-only profile limit")
         if self.cpu_enabled and self.memory_request_gib is None:
             raise ValueError("RAM request is required when CPU is enabled")
         if self.cpu_enabled != (self.threads is not None):
@@ -129,7 +135,7 @@ class InferenceInstanceConfigRecord(BaseModel):
         max_length=205,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf$",
     )
-    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    context_size: int = Field(strict=True, ge=512, le=131072)
     memory_request_gib: int = Field(strict=True, ge=1, le=128)
     threads: int | None = Field(default=None, strict=True, ge=1)
     rollout_status: Literal[
@@ -145,6 +151,12 @@ class InferenceInstanceConfigRecord(BaseModel):
         "provisioning", "ready", "deleting", "failed", "deleted"
     ] = "ready"
     workload_error: str | None = None
+
+    @model_validator(mode="after")
+    def validate_context_profile(self) -> "InferenceInstanceConfigRecord":
+        if self.gpu_count == 0 and self.context_size > 65536:
+            raise ValueError("context size exceeds the CPU-only profile limit")
+        return self
 
 
 class InferenceInstanceRecord(BaseModel):
@@ -217,6 +229,12 @@ class ModelDownloadRecord(BaseModel):
     updated_at: str
 
 
+class ModelDownloadActiveResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    request: ModelDownloadRecord | None
+
+
 class InferenceMetricValue(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -228,12 +246,9 @@ class InferenceInstanceMetrics(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     instance_id: InferenceInstanceId
-    cpu_utilization_percent: InferenceMetricValue
     ram_used_bytes: InferenceMetricValue
-    gpu_utilization_percent: InferenceMetricValue
     vram_used_bytes: InferenceMetricValue
     vram_total_bytes: InferenceMetricValue
-    sampled_at: str | None
 
 
 class InferenceMetricsResponse(BaseModel):
@@ -1060,22 +1075,78 @@ def register_management_portal(app: FastAPI, settings: PortalSettings) -> None:
                 status_code=503, detail="model download status unavailable"
             ) from error
 
-    @router.get("/api/inference-model-downloads/{request_id}")
-    async def inference_model_download_status(
-        request: Request, request_id: UUID
-    ) -> dict[str, object]:
-        _dashboard_login(request, settings)
+    @router.get("/api/inference-model-downloads/active")
+    async def active_inference_model_download(request: Request) -> dict[str, object]:
+        login = _dashboard_login(request, settings)
         if not dashboard_session_is_owner(request, settings):
             raise HTTPException(status_code=403, detail="organization owner required")
         response = await _langgraph_request(
             request,
             settings,
             method="GET",
-            path=f"/internal/management/inference-model-downloads/{request_id}",
+            path=(
+                "/internal/management/inference-model-downloads/active?requested_by="
+                f"{quote(login)}"
+            ),
+        )
+        try:
+            record = ModelDownloadActiveResponse.model_validate(response)
+            if record.request is not None and record.request.requested_by != login:
+                raise ValueError("active download owner mismatch")
+            return record.model_dump(mode="json")
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="model download status unavailable"
+            ) from error
+
+    @router.get("/api/inference-model-downloads/latest-failed")
+    async def latest_failed_inference_model_download(
+        request: Request,
+    ) -> dict[str, object]:
+        login = _dashboard_login(request, settings)
+        if not dashboard_session_is_owner(request, settings):
+            raise HTTPException(status_code=403, detail="organization owner required")
+        response = await _langgraph_request(
+            request,
+            settings,
+            method="GET",
+            path=(
+                "/internal/management/inference-model-downloads/latest-failed"
+                f"?requested_by={quote(login)}"
+            ),
+        )
+        try:
+            record = ModelDownloadActiveResponse.model_validate(response)
+            if record.request is not None and record.request.requested_by != login:
+                raise ValueError("failed download owner mismatch")
+            return record.model_dump(mode="json")
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="model download status unavailable"
+            ) from error
+
+    @router.get("/api/inference-model-downloads/{request_id}")
+    async def inference_model_download_status(
+        request: Request, request_id: UUID
+    ) -> dict[str, object]:
+        login = _dashboard_login(request, settings)
+        if not dashboard_session_is_owner(request, settings):
+            raise HTTPException(status_code=403, detail="organization owner required")
+        response = await _langgraph_request(
+            request,
+            settings,
+            method="GET",
+            path=(
+                f"/internal/management/inference-model-downloads/{request_id}"
+                f"?requested_by={quote(login)}"
+            ),
             not_found_detail="model download not found",
         )
         try:
-            return ModelDownloadRecord.model_validate(response).model_dump(mode="json")
+            record = ModelDownloadRecord.model_validate(response)
+            if record.requested_by != login:
+                raise ValueError("download owner mismatch")
+            return record.model_dump(mode="json")
         except Exception as error:
             raise HTTPException(
                 status_code=503, detail="model download status unavailable"

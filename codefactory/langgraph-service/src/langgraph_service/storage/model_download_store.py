@@ -20,13 +20,24 @@ from langgraph_service.model_download import (
 )
 
 FailureCode = Literal[
-    "hash_mismatch", "too_large", "policy_rejected", "download_failed"
+    "hash_mismatch",
+    "too_large",
+    "policy_rejected",
+    "download_failed",
+    "worker_crashed",
 ]
+MODEL_DOWNLOAD_MAX_ATTEMPTS = 5
+MODEL_DOWNLOAD_RETRY_BASE_SECONDS = 15
+MODEL_DOWNLOAD_RETRY_MAX_SECONDS = 120
 PUBLIC_FAILURES: dict[FailureCode, str] = {
     "hash_mismatch": "Model artifact SHA-256 did not match.",
     "too_large": "Model artifact exceeds the 100 GiB size limit.",
     "policy_rejected": "Model download was rejected by URL or network safety policy.",
     "download_failed": "Model download failed; verify artifact availability and retry.",
+    "worker_crashed": (
+        "Model download stopped after 5 worker attempts; check worker health and "
+        "submit a new request to retry."
+    ),
 }
 _TRANSITIONS = {
     "queued": frozenset({"downloading", "failed"}),
@@ -108,6 +119,7 @@ class PostgresModelDownloadStore:
                 ) as connection,
                 connection.cursor() as cursor,
             ):
+                self._recover_expired_leases(cursor)
                 cursor.execute(
                     "SELECT request_id "
                     "FROM langgraph_service.inference_model_download_request "
@@ -130,19 +142,75 @@ class PostgresModelDownloadStore:
             raise ValueError("a shared model download is already active") from error
         return self._request(row)
 
-    def get(self, request_id: UUID) -> ModelDownloadRequest | None:
+    def get_for_owner(
+        self, request_id: UUID, *, requested_by: str
+    ) -> ModelDownloadRequest | None:
+        if not isinstance(requested_by, str) or not _GITHUB_LOGIN.fullmatch(
+            requested_by
+        ):
+            raise ValueError("requested_by must be a GitHub login")
         with (
             self._connection_factory(
                 self._database_url, row_factory=dict_row
             ) as connection,
             connection.cursor() as cursor,
         ):
+            self._recover_expired_leases(cursor)
             cursor.execute(
                 "SELECT request_id, model_filename, model_url, model_sha256, "
                 "requested_by, status, public_error, attempts, created_at, updated_at "
                 "FROM langgraph_service.inference_model_download_request "
-                "WHERE request_id = %s",
-                (request_id,),
+                "WHERE request_id = %s AND requested_by = %s",
+                (request_id, requested_by),
+            )
+            row = cursor.fetchone()
+        return self._request(row) if row is not None else None
+
+    def get_active_for_owner(self, *, requested_by: str) -> ModelDownloadRequest | None:
+        if not isinstance(requested_by, str) or not _GITHUB_LOGIN.fullmatch(
+            requested_by
+        ):
+            raise ValueError("requested_by must be a GitHub login")
+        with (
+            self._connection_factory(
+                self._database_url, row_factory=dict_row
+            ) as connection,
+            connection.cursor() as cursor,
+        ):
+            self._recover_expired_leases(cursor)
+            cursor.execute(
+                "SELECT request_id, model_filename, model_url, model_sha256, "
+                "requested_by, status, public_error, attempts, created_at, updated_at "
+                "FROM langgraph_service.inference_model_download_request "
+                "WHERE requested_by = %s "
+                "AND status IN ('queued', 'downloading', 'verifying') "
+                "ORDER BY created_at DESC, request_id DESC LIMIT 1",
+                (requested_by,),
+            )
+            row = cursor.fetchone()
+        return self._request(row) if row is not None else None
+
+    def get_latest_failed_for_owner(
+        self, *, requested_by: str
+    ) -> ModelDownloadRequest | None:
+        if not isinstance(requested_by, str) or not _GITHUB_LOGIN.fullmatch(
+            requested_by
+        ):
+            raise ValueError("requested_by must be a GitHub login")
+        with (
+            self._connection_factory(
+                self._database_url, row_factory=dict_row
+            ) as connection,
+            connection.cursor() as cursor,
+        ):
+            self._recover_expired_leases(cursor)
+            cursor.execute(
+                "SELECT request_id, model_filename, model_url, model_sha256, "
+                "requested_by, status, public_error, attempts, created_at, updated_at "
+                "FROM langgraph_service.inference_model_download_request "
+                "WHERE requested_by = %s AND status = 'failed' "
+                "ORDER BY updated_at DESC, request_id DESC LIMIT 1",
+                (requested_by,),
             )
             row = cursor.fetchone()
         return self._request(row) if row is not None else None
@@ -157,11 +225,16 @@ class PostgresModelDownloadStore:
             ) as connection,
             connection.cursor() as cursor,
         ):
+            self._recover_expired_leases(cursor)
             cursor.execute(
                 "WITH candidate AS ("
                 " SELECT request_id FROM langgraph_service.inference_model_download_request"
-                " WHERE status = 'queued' OR (status IN ('downloading', 'verifying')"
-                " AND lease_until < now())"
+                f" WHERE (status = 'queued' AND attempts < {MODEL_DOWNLOAD_MAX_ATTEMPTS})"
+                " OR (status IN ('downloading', 'verifying')"
+                f" AND attempts < {MODEL_DOWNLOAD_MAX_ATTEMPTS}"
+                " AND lease_until + (LEAST("
+                f"{MODEL_DOWNLOAD_RETRY_MAX_SECONDS}, {MODEL_DOWNLOAD_RETRY_BASE_SECONDS}"
+                " * POWER(2, GREATEST(attempts - 1, 0))) * interval '1 second') <= now())"
                 " ORDER BY created_at, request_id LIMIT 1 FOR UPDATE SKIP LOCKED"
                 ") UPDATE langgraph_service.inference_model_download_request AS request"
                 " SET status = 'downloading', attempts = request.attempts + 1,"
@@ -386,6 +459,18 @@ class PostgresModelDownloadStore:
             expected=None,
             target="failed",
             public_error=PUBLIC_FAILURES[code],
+        )
+
+    @staticmethod
+    def _recover_expired_leases(cursor: Any) -> None:
+        cursor.execute(
+            "UPDATE langgraph_service.inference_model_download_request "
+            "SET status = 'failed', public_error = %s, "
+            "lease_token = NULL, lease_until = NULL, "
+            "updated_at = now() "
+            "WHERE ((status IN ('downloading', 'verifying') AND lease_until <= now()) "
+            f"OR status = 'queued') AND attempts >= {MODEL_DOWNLOAD_MAX_ATTEMPTS}",
+            (PUBLIC_FAILURES["worker_crashed"],),
         )
 
     def _transition_request(

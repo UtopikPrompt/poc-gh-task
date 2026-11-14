@@ -15,16 +15,32 @@ from pydantic import TypeAdapter
 from langgraph_service.inference_config import (
     InferenceInstance,
     InferenceInstanceConfig,
+    NewInferenceInstanceId,
 )
 from langgraph_service.model_download import validate_model_filename
 
 _GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 _INSTANCE_ID_ADAPTER = TypeAdapter(InferenceInstance)
-WORKLOAD_FAILURE = "Inference workload reconciliation failed; check the inference controller and retry."
+_NEW_INSTANCE_ID_ADAPTER = TypeAdapter(NewInferenceInstanceId)
+WORKLOAD_CAPACITY_RETRY = "Inference workload is waiting for CPU, memory, or GPU capacity; retrying automatically."
+WORKLOAD_TRANSIENT_RETRY = (
+    "Inference controller is temporarily unavailable; retrying automatically."
+)
+WORKLOAD_CAPACITY_EXHAUSTED = (
+    "Inference workload could not be reconciled after 5 attempts. Check Kubernetes "
+    "capacity and controller health, then delete and recreate the instance."
+)
+WORKLOAD_RUNTIME_FAILURE = (
+    "Inference workload configuration or runtime failed. Review the selected model and "
+    "resources, then delete and recreate the instance."
+)
 WORKLOAD_CONTEXT_MEMORY_FAILURE = (
     "Inference runtime could not allocate memory for this context. Reduce context size "
     "or provide more runtime memory, then recreate the instance."
 )
+WORKLOAD_MAX_ATTEMPTS = 5
+WORKLOAD_RETRY_BASE_SECONDS = 30
+WORKLOAD_RETRY_MAX_SECONDS = 240
 WORKLOAD_INSUFFICIENT_CPU_FAILURE = (
     "Insufficient CPU is available on eligible nodes. Lower the CPU thread request "
     "and recreate the workload."
@@ -114,6 +130,7 @@ class PostgresInferenceInstanceConfigStore:
     ) -> InferenceInstanceSnapshot:
         if not isinstance(config, InferenceInstanceConfig):
             config = InferenceInstanceConfig.model_validate(config)
+        _NEW_INSTANCE_ID_ADAPTER.validate_python(config.instance_id)
         if not isinstance(created_by, str) or not _GITHUB_LOGIN.fullmatch(created_by):
             raise ValueError("created_by must be a GitHub login")
         with (
@@ -384,14 +401,29 @@ class PostgresInferenceInstanceConfigStore:
             connection.cursor() as cursor,
         ):
             cursor.execute(
+                "WITH exhausted AS ("
+                "UPDATE langgraph_service.inference_workload_outbox "
+                "SET status = 'failed', lease_token = NULL, lease_until = NULL, "
+                "completed_lease_token = NULL, updated_at = now() "
+                "WHERE ((status = 'leased' AND lease_until <= now()) "
+                "OR status = 'pending') AND attempts >= %s "
+                "RETURNING instance_id) "
+                "UPDATE langgraph_service.inference_instance_config "
+                "SET workload_status = 'failed', workload_error = %s "
+                "WHERE instance_id IN (SELECT instance_id FROM exhausted)",
+                (WORKLOAD_MAX_ATTEMPTS, WORKLOAD_CAPACITY_EXHAUSTED),
+            )
+            cursor.execute(
                 "SELECT event.event_id, event.instance_id, event.operation, "
                 "event.attempts, config.model_filename, config.gpu_count, config.cpu_enabled, "
                 "config.memory_request_gib, config.context_size, config.threads "
                 "FROM langgraph_service.inference_workload_outbox AS event "
                 "JOIN langgraph_service.inference_instance_config AS config "
                 "ON config.instance_id = event.instance_id "
-                "WHERE ((event.status = 'pending' AND event.available_at <= now()) OR "
-                "(event.status = 'leased' AND event.lease_until <= now())) "
+                "WHERE ((event.status = 'pending' AND event.attempts < %s "
+                "AND event.available_at <= now()) OR "
+                "(event.status = 'leased' AND event.attempts < %s "
+                "AND event.lease_until <= now())) "
                 "AND ((event.operation = 'ensure' AND config.is_active) OR "
                 "(event.operation = 'delete' AND NOT config.is_active)) "
                 "AND NOT EXISTS ("
@@ -401,7 +433,8 @@ class PostgresInferenceInstanceConfigStore:
                 "AND active_event.lease_until > now() "
                 "AND active_event.event_id <> event.event_id) "
                 "ORDER BY event.created_at, event.event_id "
-                "FOR UPDATE OF event, config SKIP LOCKED LIMIT 1"
+                "FOR UPDATE OF event, config SKIP LOCKED LIMIT 1",
+                (WORKLOAD_MAX_ATTEMPTS, WORKLOAD_MAX_ATTEMPTS),
             )
             row = cursor.fetchone()
             if row is None:
@@ -444,14 +477,24 @@ class PostgresInferenceInstanceConfigStore:
         *,
         succeeded: bool,
         failure_reason: Literal[
-            "context_memory", "insufficient_cpu", "insufficient_memory"
+            "transient",
+            "invalid_configuration",
+            "runtime_failure",
+            "context_memory",
+            "insufficient_cpu",
+            "insufficient_gpu",
+            "insufficient_memory",
         ]
         | None = None,
     ) -> str:
         if failure_reason not in {
             None,
+            "transient",
+            "invalid_configuration",
+            "runtime_failure",
             "context_memory",
             "insufficient_cpu",
+            "insufficient_gpu",
             "insufficient_memory",
         }:
             raise ValueError("unsupported inference workload failure reason")
@@ -466,7 +509,7 @@ class PostgresInferenceInstanceConfigStore:
             connection.cursor() as cursor,
         ):
             cursor.execute(
-                "SELECT instance_id, operation, status, lease_token, "
+                "SELECT instance_id, operation, status, lease_token, attempts, "
                 "completed_lease_token, (lease_until > now()) AS lease_active "
                 "FROM langgraph_service.inference_workload_outbox "
                 "WHERE event_id = %s FOR UPDATE",
@@ -485,46 +528,76 @@ class PostgresInferenceInstanceConfigStore:
                 or not event["lease_active"]
             ):
                 raise ValueError("inference workload lease is stale")
-            terminal_status = "succeeded" if succeeded else "pending"
+            attempts = event["attempts"]
+            retryable = failure_reason in {
+                "transient",
+                "insufficient_cpu",
+                "insufficient_gpu",
+                "insufficient_memory",
+            }
+            retrying = not succeeded and retryable and attempts < WORKLOAD_MAX_ATTEMPTS
+            terminal_status = (
+                "succeeded" if succeeded else "pending" if retrying else "failed"
+            )
+            retry_delay = min(
+                WORKLOAD_RETRY_BASE_SECONDS * 2 ** max(0, attempts - 1),
+                WORKLOAD_RETRY_MAX_SECONDS,
+            )
             cursor.execute(
                 "UPDATE langgraph_service.inference_workload_outbox "
                 "SET status = %s, lease_token = NULL, lease_until = NULL, "
                 "completed_lease_token = %s, "
                 "available_at = CASE WHEN %s = 'pending' "
-                "THEN now() + interval '30 seconds' ELSE available_at END, "
+                "THEN now() + (%s * interval '1 second') ELSE available_at END, "
                 "updated_at = now() "
                 "WHERE event_id = %s",
                 (
                     terminal_status,
                     lease_token if succeeded else None,
                     terminal_status,
+                    retry_delay,
                     event_id,
                 ),
             )
-            workload_status = (
-                ("ready" if event["operation"] == "ensure" else "deleted")
-                if succeeded
-                else "failed"
-            )
+            if succeeded:
+                workload_status = (
+                    "ready" if event["operation"] == "ensure" else "deleted"
+                )
+            elif retrying:
+                workload_status = (
+                    "deleting" if event["operation"] == "delete" else "provisioning"
+                )
+            else:
+                workload_status = "failed"
+            if succeeded:
+                workload_error = None
+            elif failure_reason == "context_memory":
+                workload_error = WORKLOAD_CONTEXT_MEMORY_FAILURE
+            elif retryable and not retrying:
+                workload_error = WORKLOAD_CAPACITY_EXHAUSTED
+            elif failure_reason == "insufficient_cpu":
+                workload_error = WORKLOAD_INSUFFICIENT_CPU_FAILURE
+            elif failure_reason == "insufficient_gpu":
+                workload_error = WORKLOAD_CAPACITY_RETRY
+            elif failure_reason == "insufficient_memory":
+                workload_error = WORKLOAD_INSUFFICIENT_MEMORY_FAILURE
+            elif failure_reason == "transient" and retrying:
+                workload_error = WORKLOAD_TRANSIENT_RETRY
+            elif retrying:
+                workload_error = WORKLOAD_CAPACITY_RETRY
+            else:
+                workload_error = WORKLOAD_RUNTIME_FAILURE
             cursor.execute(
                 "UPDATE langgraph_service.inference_instance_config "
                 "SET workload_status = %s, workload_error = %s "
                 "WHERE instance_id = %s",
                 (
                     workload_status,
-                    None
-                    if succeeded
-                    else WORKLOAD_CONTEXT_MEMORY_FAILURE
-                    if failure_reason == "context_memory"
-                    else WORKLOAD_INSUFFICIENT_CPU_FAILURE
-                    if failure_reason == "insufficient_cpu"
-                    else WORKLOAD_INSUFFICIENT_MEMORY_FAILURE
-                    if failure_reason == "insufficient_memory"
-                    else WORKLOAD_FAILURE,
+                    workload_error,
                     event["instance_id"],
                 ),
             )
-        return "succeeded" if succeeded else "retrying"
+        return "succeeded" if succeeded else "retrying" if retrying else "failed"
 
     @staticmethod
     def _snapshot(row: dict[str, Any]) -> InferenceInstanceSnapshot:

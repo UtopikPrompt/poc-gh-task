@@ -125,7 +125,7 @@ jq -e --arg github "$github_tag_ref" --arg langgraph "$langgraph_tag_ref" '
 ' "$rendered_json" >/dev/null || fail "The rendered GitHub Deployment must use its :dev image with imagePullPolicy Always."
 jq -e --arg image "$langgraph_tag_ref" '
   def containers: (.spec.template.spec // {}) | ((.initContainers // []) + (.containers // []));
-  [ .[] | select((.kind == "Deployment" and .metadata.name == "langgraph-service") or (.kind == "Job" and .metadata.name == "codefactory-database-migrations")) | containers[] | select(.image == $image and .imagePullPolicy == "Always") ] | length == 3
+  [ .[] | select((.kind == "Deployment" and .metadata.name == "langgraph-service") or (.kind == "Job" and .metadata.name == "codefactory-database-migrations")) | containers[] | select(.image == $image and .imagePullPolicy == "Always") ] | length == 4
 ' "$rendered_json" >/dev/null || fail "The rendered LangGraph Deployment and migration Job must use their :dev image with imagePullPolicy Always."
 jq -e --arg image "$github_tag_ref" '
   [ .[] | select(.kind == "Job" and .metadata.name == "codefactory-database-migrations") | .spec.template.spec.initContainers[] | select(.name == "copy-github-migrations" and .image == $image and .imagePullPolicy == "Always") ] | length == 1
@@ -133,6 +133,9 @@ jq -e --arg image "$github_tag_ref" '
 jq -e --arg image "$portal_tag_ref" '
   [ .[] | select(.kind == "Deployment" and .metadata.name == "management-portal") | .spec.template.spec.containers[] | select(.image == $image and .imagePullPolicy == "Always") ] | length == 1
 ' "$rendered_json" >/dev/null || fail "The rendered management portal must use its :dev image with imagePullPolicy Always."
+jq -e '
+  [ .[] | select(.kind == "Job" and .metadata.name == "codefactory-database-migrations") | .spec.template.spec.containers[] | select(.name == "migrate") | .env[] | select(.name == "MIGRATION_PROFILE" and .value == "dev-025-028") ] | length == 1
+' "$rendered_json" >/dev/null || fail "The dev migration Job must select the ordered 025-028 profile."
 
 declare -a github_migrations=()
 declare -a langgraph_migrations=()
@@ -141,7 +144,7 @@ langgraph_init_seen=false
 while IFS=$'\t' read -r container_name args; do
   case "$container_name" in
     copy-github-migrations) target_migrations=github ; github_init_seen=true ;;
-    copy-langgraph-migration) target_migrations=langgraph ; langgraph_init_seen=true ;;
+    copy-langgraph-migration|copy-inference-resource-migrations) target_migrations=langgraph ; langgraph_init_seen=true ;;
     *) fail "Unrecognized migration Job init container '$container_name'; review migration artifact preflight." ;;
   esac
   while [[ "$args" =~ /app/migrations/([A-Za-z0-9_.-]+\.sql) ]]; do
@@ -161,6 +164,16 @@ while IFS=$'\t' read -r container_name args; do
 done < <(jq -r '.[] | select(.kind == "Job" and .metadata.name == "codefactory-database-migrations") | .spec.template.spec.initContainers[] | [.name, (.args // [] | join(" "))] | @tsv' "$rendered_json")
 [[ "$github_init_seen" == true && "${#github_migrations[@]}" -gt 0 ]] || fail "Unable to derive GitHub migration SQL paths from the rendered migration Job."
 [[ "$langgraph_init_seen" == true && "${#langgraph_migrations[@]}" -gt 0 ]] || fail "Unable to derive LangGraph migration SQL paths from the rendered migration Job."
+expected_late_migrations=(
+  app/migrations/025_agent_roster_instance_assignments.sql
+  app/migrations/026_bounded_inference_workload_retries.sql
+  app/migrations/027_inference_context_size_cap.sql
+  app/migrations/028_model_download_crash_recovery.sql
+)
+for index in "${!expected_late_migrations[@]}"; do
+  migration_index=$((${#langgraph_migrations[@]} - ${#expected_late_migrations[@]} + index))
+  [[ "${langgraph_migrations[$migration_index]}" == "${expected_late_migrations[$index]}" ]] || fail "The migration Job must stage migrations 025-028 in numeric order."
+done
 
 verify_migration_set() {
   local source_dir="$1"

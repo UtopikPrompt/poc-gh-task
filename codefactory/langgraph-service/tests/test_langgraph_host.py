@@ -276,19 +276,28 @@ def test_available_node_memory_uses_allocatable_minus_scheduled_pod_requests():
 
 def test_inference_instance_api_model_accepts_large_gpu_context():
     instance = host.InferenceInstanceCreate(
-        instance_id="gpu-large-context",
+        instance_id="ab234567cd",
         gpu_count=2,
         cpu_enabled=False,
         model_filename="approved.gguf",
         memory_request_gib=8,
-        context_size=65536,
+        context_size=131072,
         created_by="owner",
     )
 
-    assert instance.context_size == 65536
+    assert instance.context_size == 131072
+    with pytest.raises(ValueError):
+        host.InferenceInstanceCreate(
+            instance_id="ab234567ce",
+            gpu_count=1,
+            cpu_enabled=False,
+            model_filename="approved.gguf",
+            context_size=131073,
+            created_by="owner",
+        )
 
     cpu_instance = host.InferenceInstanceCreate(
-        instance_id="cpu-large-context",
+        instance_id="ef234567ab",
         gpu_count=0,
         cpu_enabled=True,
         model_filename="approved.gguf",
@@ -298,6 +307,17 @@ def test_inference_instance_api_model_accepts_large_gpu_context():
         created_by="owner",
     )
     assert cpu_instance.context_size == 65536
+    with pytest.raises(ValueError):
+        host.InferenceInstanceCreate(
+            instance_id="ef234567ab",
+            gpu_count=0,
+            cpu_enabled=True,
+            model_filename="approved.gguf",
+            memory_request_gib=8,
+            context_size=65537,
+            threads=16,
+            created_by="owner",
+        )
     assert cpu_instance.threads == 16
 
 
@@ -559,6 +579,29 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
                 }
             )
 
+        def get_for_owner(self, _request_id, *, requested_by):
+            if requested_by != self.request.requested_by:
+                return None
+            return self.get(_request_id)
+
+        def get_active_for_owner(self, *, requested_by):
+            return self.request if requested_by == self.request.requested_by else None
+
+        def get_latest_failed_for_owner(self, *, requested_by):
+            if requested_by != self.request.requested_by:
+                return None
+            return SimpleNamespace(
+                **{
+                    **vars(self.request),
+                    "status": "failed",
+                    "public_error": (
+                        "Model download stopped after 5 worker attempts; check "
+                        "worker health and submit a new request to retry."
+                    ),
+                    "attempts": 5,
+                }
+            )
+
         def claim_rollout(self, *, lease_seconds):
             assert lease_seconds == 120
             return SimpleNamespace(
@@ -662,7 +705,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             unauthenticated_instance_create = client.post(
                 "/internal/management/inference-instances",
                 json={
-                    "instance_id": "gpu-extra",
+                    "instance_id": "ab234567cd",
                     "gpu_count": 2,
                     "cpu_enabled": True,
                     "model_filename": "model.gguf",
@@ -679,7 +722,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             invalid_cpu_context = client.put(
                 "/internal/management/inference-instances/cpu/context",
                 headers=headers,
-                json={"context_size": 2147483648, "updated_by": "owner-login"},
+                json={"context_size": 65537, "updated_by": "owner-login"},
             )
             non_integer_context = client.put(
                 "/internal/management/inference-instances/cpu/context",
@@ -689,7 +732,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             updated_context = client.put(
                 "/internal/management/inference-instances/cpu/context",
                 headers=headers,
-                json={"context_size": 65536, "updated_by": "owner-login"},
+                json={"context_size": 4096, "updated_by": "owner-login"},
             )
             context_while_reconciling = client.put(
                 "/internal/management/inference-instances/cpu/context",
@@ -700,7 +743,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
                 "/internal/management/inference-instances",
                 headers=headers,
                 json={
-                    "instance_id": "gpu-extra",
+                    "instance_id": "ab234567cd",
                     "gpu_count": 2,
                     "cpu_enabled": True,
                     "model_filename": "model.gguf",
@@ -714,7 +757,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
                 "/internal/management/inference-instances",
                 headers=headers,
                 json={
-                    "instance_id": "gpu-oversized",
+                    "instance_id": "ef234567ab",
                     "gpu_count": 3,
                     "cpu_enabled": False,
                     "model_filename": "model.gguf",
@@ -727,7 +770,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
                 "/internal/management/inference-instances",
                 headers=headers,
                 json={
-                    "instance_id": "gpu-memory-oversized",
+                    "instance_id": "gh234567cd",
                     "gpu_count": 0,
                     "cpu_enabled": True,
                     "model_filename": "model.gguf",
@@ -738,7 +781,7 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
                 },
             )
             deleted_instance = client.delete(
-                "/internal/management/inference-instances/gpu-extra",
+                "/internal/management/inference-instances/ab234567cd",
                 headers=headers,
             )
             available_models = client.get(
@@ -781,6 +824,27 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
             )
             download_status = client.get(
                 "/internal/management/inference-model-downloads/00000000-0000-0000-0000-000000000001",
+                params={"requested_by": "owner-login"},
+                headers=headers,
+            )
+            other_owner_download_status = client.get(
+                "/internal/management/inference-model-downloads/00000000-0000-0000-0000-000000000001",
+                params={"requested_by": "other-owner"},
+                headers=headers,
+            )
+            active_download_status = client.get(
+                "/internal/management/inference-model-downloads/active",
+                params={"requested_by": "owner-login"},
+                headers=headers,
+            )
+            latest_failed_download_status = client.get(
+                "/internal/management/inference-model-downloads/latest-failed",
+                params={"requested_by": "owner-login"},
+                headers=headers,
+            )
+            other_owner_failed_download_status = client.get(
+                "/internal/management/inference-model-downloads/latest-failed",
+                params={"requested_by": "other-owner"},
                 headers=headers,
             )
             legacy_download_route = client.post(
@@ -920,20 +984,20 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
     assert invalid_cpu_context.status_code == 422
     assert non_integer_context.status_code == 422
     assert updated_context.status_code == 200
-    assert updated_context.json()["config"]["context_size"] == 65536
+    assert updated_context.json()["config"]["context_size"] == 4096
     assert updated_context.json()["config"]["workload_status"] == "provisioning"
     assert context_while_reconciling.status_code == 409
     assert created_instance.status_code == 201
     assert oversized_gpu_request.status_code == 422
     assert oversized_memory_request.status_code == 201
-    assert created_instance.json()["config"]["instance_id"] == "gpu-extra"
+    assert created_instance.json()["config"]["instance_id"] == "ab234567cd"
     assert created_instance.json()["config"]["memory_request_gib"] == 12
     assert oversized_memory_request.json()["config"]["memory_request_gib"] == 9
     assert memory_reads == [16]
     assert deleted_instance.status_code == 200
     assert deleted_instance.json() == {
         "deletion_queued": True,
-        "instance_id": "gpu-extra",
+        "instance_id": "ab234567cd",
         "workload_status": "deleting",
     }
     assert active_instance_delete.status_code == 409
@@ -953,6 +1017,17 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
     assert malformed_download.status_code == 422
     assert "credential-marker" not in malformed_download.text
     assert submitted_download.status_code == 202
+    assert download_status.status_code == 200
+    assert other_owner_download_status.status_code == 404
+    assert active_download_status.status_code == 200
+    assert latest_failed_download_status.status_code == 200
+    assert other_owner_failed_download_status.status_code == 200
+    assert active_download_status.json()["request"]["request_id"] == (
+        "00000000-0000-0000-0000-000000000001"
+    )
+    assert latest_failed_download_status.json()["request"]["status"] == "failed"
+    assert latest_failed_download_status.json()["request"]["attempts"] == 5
+    assert other_owner_failed_download_status.json() == {"request": None}
     assert legacy_download_route.status_code == 404
     assert metadata_urls == ["https://huggingface.co/org/repo/model.gguf"]
     assert download_submissions == [
@@ -989,10 +1064,10 @@ def test_private_management_api_is_authenticated_and_projects_safe_state(monkeyp
     assert [item["instance_id"] for item in metrics.json()["instances"]] == [
         "gpu",
         "cpu",
-        "gpu-memory-oversized",
+        "gh234567cd",
     ]
     assert all(
-        item["cpu_utilization_percent"]["status"] == "unavailable"
+        item["ram_used_bytes"]["status"] == "unavailable"
         for item in metrics.json()["instances"]
     )
     assert [

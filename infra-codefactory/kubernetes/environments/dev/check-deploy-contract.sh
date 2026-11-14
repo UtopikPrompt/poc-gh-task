@@ -18,13 +18,16 @@ jq -e '
 ' <<< "$rendered_json" >/dev/null
 jq -e '
   def containers: (.spec.template.spec // {}) | ((.initContainers // []) + (.containers // []));
-  [ .[] | select((.kind == "Deployment" and .metadata.name == "langgraph-service") or (.kind == "Job" and .metadata.name == "codefactory-database-migrations")) | containers[] | select(.image == "ghcr.io/utopikprompt/poc-gh-task-langgraph-service:dev" and .imagePullPolicy == "Always") ] | length == 3
+  [ .[] | select((.kind == "Deployment" and .metadata.name == "langgraph-service") or (.kind == "Job" and .metadata.name == "codefactory-database-migrations")) | containers[] | select(.image == "ghcr.io/utopikprompt/poc-gh-task-langgraph-service:dev" and .imagePullPolicy == "Always") ] | length == 4
 ' <<< "$rendered_json" >/dev/null
 jq -e '
   [ .[] | select(.kind == "Job" and .metadata.name == "codefactory-database-migrations") | .spec.template.spec.initContainers[] | select(.name == "copy-github-migrations" and .image == "ghcr.io/utopikprompt/poc-gh-task-github-service:dev" and .imagePullPolicy == "Always") ] | length == 1
 ' <<< "$rendered_json" >/dev/null
 jq -e '
   [ .[] | select(.kind == "Deployment" and .metadata.name == "management-portal") | .spec.template.spec.containers[] | select(.image == "ghcr.io/utopikprompt/poc-gh-task-management-portal:dev" and .imagePullPolicy == "Always") ] | length == 1
+' <<< "$rendered_json" >/dev/null
+jq -e '
+  [ .[] | select(.kind == "Job" and .metadata.name == "codefactory-database-migrations") | .spec.template.spec.containers[] | select(.name == "migrate") | .env[] | select(.name == "MIGRATION_PROFILE" and .value == "dev-025-028") ] | length == 1
 ' <<< "$rendered_json" >/dev/null
 
 check_migration_set() {
@@ -37,7 +40,7 @@ check_migration_set() {
   mapfile -t rendered_paths < <(
     jq -r --arg init_name "$init_name" '
       .[] | select(.kind == "Job" and .metadata.name == "codefactory-database-migrations") |
-      .spec.template.spec.initContainers[] | select(.name == $init_name) | .args[] |
+      .spec.template.spec.initContainers[] | select(.name | test($init_name)) | .args[] |
       scan("/app/migrations/([A-Za-z0-9_.-]+\\.sql)") | "app/migrations/" + .[0]
     ' <<< "$rendered_json" | sort
   )
@@ -60,5 +63,16 @@ check_migration_set() {
 }
 
 check_migration_set copy-github-migrations "$repo_root/codefactory/github-service/migrations"
-check_migration_set copy-langgraph-migration "$repo_root/codefactory/langgraph-service/migrations"
+check_migration_set '^copy-(langgraph-migration|inference-resource-migrations)$' "$repo_root/codefactory/langgraph-service/migrations"
+jq -e '
+  [ .[] | select(.kind == "Job" and .metadata.name == "codefactory-database-migrations") | .spec.template.spec.initContainers[] | select(.name == "copy-inference-resource-migrations") | .args[] | scan("/app/migrations/([A-Za-z0-9_.-]+\\.sql)") | .[0] ] == [
+    "022_inference_context_without_profile_cap.sql",
+    "023_inference_cpu_request.sql",
+    "024_inference_unschedulable_memory.sql",
+    "025_agent_roster_instance_assignments.sql",
+    "026_bounded_inference_workload_retries.sql",
+    "027_inference_context_size_cap.sql",
+    "028_model_download_crash_recovery.sql"
+  ]
+' <<< "$rendered_json" >/dev/null
 printf 'Dev deployment contract passed: mutable :dev refs, Always pulls, and complete migration copy lists.\n'

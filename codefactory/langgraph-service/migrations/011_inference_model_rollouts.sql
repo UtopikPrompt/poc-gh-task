@@ -9,7 +9,7 @@ WHERE config.current_request_id = request.request_id;
 ALTER TABLE langgraph_service.inference_instance_config
     ADD COLUMN rollout_status TEXT NOT NULL DEFAULT 'not_requested'
         CHECK (rollout_status IN (
-            'not_requested', 'waiting_for_download', 'pending', 'rolling_out', 'ready', 'failed'
+            'not_requested', 'pending', 'rolling_out', 'ready', 'failed'
         )),
     ADD COLUMN rollout_request_id UUID,
     ADD COLUMN rollout_error TEXT CHECK (

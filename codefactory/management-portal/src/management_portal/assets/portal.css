@@ -79,6 +79,19 @@ header form {
     color: var(--accent-strong);
 }
 
+.dashboard-status {
+    align-items: center;
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    margin: 10px 0;
+}
+
+#live-status {
+    flex: 1;
+    min-width: 0;
+}
+
 section {
     padding: var(--section-space) 0;
     border-bottom: 1px solid var(--border-default);
@@ -117,7 +130,7 @@ label {
 .inference-create-settings {
     display: grid;
     gap: 8px 12px;
-    grid-template-columns: minmax(220px, 1.55fr) minmax(96px, 0.7fr) minmax(150px, 1.1fr) minmax(240px, 1.8fr) minmax(120px, 0.8fr);
+    grid-template-columns: minmax(220px, 1.55fr) minmax(96px, 0.7fr) minmax(150px, 1.1fr) minmax(240px, 1.8fr) minmax(120px, 0.8fr) auto;
 }
 
 .inference-create-settings>div {
@@ -184,8 +197,7 @@ label {
     visibility: visible;
 }
 
-.inference-create-settings label,
-.inference-create-identity label {
+.inference-create-settings label {
     margin-bottom: 0;
 }
 
@@ -196,33 +208,9 @@ label {
     height: 38px;
 }
 
-.inference-create-identity {
-    display: grid;
-    gap: 4px 12px;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: auto auto auto;
-}
-
-.inference-create-identity label {
-    grid-column: 1;
-    grid-row: 1;
-}
-
-.inference-create-identity input {
-    grid-column: 1;
-    grid-row: 2;
-    min-width: 0;
-}
-
-.inference-create-identity p {
-    grid-column: 1;
-    grid-row: 3;
-}
-
-.inference-create-identity button {
-    align-self: center;
-    grid-column: 2;
-    grid-row: 2;
+.inference-create-actions {
+    align-self: end;
+    display: flex;
     justify-self: end;
 }
 
@@ -404,19 +392,63 @@ label {
     padding: 0;
 }
 
-.workload-status[data-state="error"],
-.rollout-status[data-state="error"] {
-    color: var(--error);
+.inference-status-indicator {
+    background: var(--text-muted);
+    border-radius: 50%;
+    display: inline-block;
+    height: 12px;
+    width: 12px;
 }
 
-.workload-status[data-state="success"],
-.rollout-status[data-state="success"] {
-    color: var(--success);
+.inference-status-details {
+    display: inline-block;
+    position: relative;
+    text-align: left;
 }
 
-.workload-status[data-state="loading"],
-.rollout-status[data-state="loading"] {
-    color: var(--warning);
+.inference-status-details summary {
+    align-items: center;
+    cursor: pointer;
+    display: flex;
+    justify-content: center;
+    list-style: none;
+    min-height: 38px;
+    min-width: 38px;
+}
+
+.inference-status-details summary::-webkit-details-marker {
+    display: none;
+}
+
+.inference-status-detail {
+    background: var(--surface-background);
+    border: 1px solid var(--border-default);
+    display: block;
+    left: 50%;
+    max-width: min(320px, 80vw);
+    min-width: 220px;
+    padding: 8px;
+    position: absolute;
+    top: 100%;
+    transform: translateX(-50%);
+    white-space: normal;
+    z-index: 5;
+}
+
+.inference-status-details:not([open])>.inference-status-detail {
+    display: none;
+}
+
+.inference-status-indicator[data-state="error"] {
+    background: var(--error);
+}
+
+.inference-status-indicator[data-state="success"] {
+    background: var(--success);
+}
+
+.inference-status-indicator[data-state="loading"] {
+    background: var(--warning);
 }
 
 .inference-instance-identity h3 {
@@ -550,7 +582,7 @@ label {
 }
 
 .inference-metrics-wrap table {
-    min-width: 760px;
+    min-width: 900px;
 }
 
 .inference-metrics-wrap .inference-instance-details form {
@@ -559,16 +591,9 @@ label {
 }
 
 .inference-status-cell {
-    min-width: 220px;
-    overflow-wrap: anywhere;
-}
-
-.inference-status-cell p {
-    margin: 0 0 6px;
-}
-
-.inference-status-cell p:last-child {
-    margin-bottom: 0;
+    min-width: 60px;
+    text-align: center;
+    width: 60px;
 }
 
 .inference-instance .model-artifact-input {
@@ -949,18 +974,6 @@ li {
         grid-template-columns: minmax(0, 1fr);
     }
 
-    .inference-create-identity {
-        grid-template-columns: minmax(0, 1fr);
-    }
-
-    .inference-create-identity button {
-        grid-column: 1;
-        grid-row: 4;
-    }
-
-    .inference-create-identity button {
-        justify-self: end;
-    }
 }
 
 @media (min-width: 601px) and (max-width: 960px) {

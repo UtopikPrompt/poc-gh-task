@@ -20,8 +20,8 @@
             </div>
             <nav class="primary-nav" aria-label="Primary navigation">
                 <a href="/">Dashboard</a>
-                <a href="/settings">LangGraph</a>
                 <a href="/inference" aria-current="page">Inference</a>
+                <a href="/settings">LangGraph</a>
             </nav>
         </header>
         <section class="settings-section inference-section" aria-labelledby="inference-heading">
@@ -39,43 +39,18 @@
                         <tr>
                             <th scope="col">Instance</th>
                             <th scope="col">Status</th>
-                            <th scope="col">CPU / GPU</th>
-                            <th scope="col">RAM / VRAM</th>
-                            <th scope="col">Sampled</th>
+                            <th scope="col">Configured / requested</th>
+                            <th scope="col">RAM / VRAM usage</th>
                         </tr>
                     </thead>
                     <tbody id="inference-metrics-body">
                         <tr>
-                            <td colspan="5">Metrics unavailable.</td>
+                            <td colspan="4">Metrics unavailable.</td>
                         </tr>
                     </tbody>
                 </table>
             </div>
             <p id="inference-metrics-message" class="audit-line" role="status" aria-live="polite"></p>
-            <form id="model-download-form" class="shared-model-download">
-                <h3>Download to shared storage</h3>
-                <p id="model-catalog-status" class="audit-line model-catalog-status" role="status" aria-live="polite">
-                    Loading model catalog...</p>
-                <div class="shared-download-fields">
-                    <div class="shared-download-url">
-                        <label for="model-download-url">Hugging Face model file URL</label>
-                        <input id="model-download-url" name="model_url" type="url" required maxlength="4096"
-                            autocomplete="off" aria-describedby="model-download-help" disabled>
-                    </div>
-                    <div class="shared-download-filename">
-                        <label for="model-download-filename">Save as</label>
-                        <input id="model-download-filename" name="model_filename" type="text" required
-                            pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf" maxlength="204" list="available-models"
-                            autocomplete="off" disabled>
-                        <datalist id="available-models"></datalist>
-                    </div>
-                    <button class="download-model" type="submit" disabled>Download</button>
-                    <p id="model-download-help" class="audit-line">The verified GGUF is added to shared storage.
-                        Assign it to an instance separately with Apply model.</p>
-                </div>
-                <p id="download-status" class="download-status" role="status" aria-live="polite">No download requested.
-                </p>
-            </form>
             <form id="inference-instance-create-form" class="inference-instance-create">
                 <div class="inference-create-settings">
                     <div id="new-inference-gpu-selection" class="gpu-selection">
@@ -136,19 +111,13 @@
                     </div>
                     <div>
                         <label for="new-inference-context-size">Context (tokens)</label>
-                        <input id="new-inference-context-size" name="context_size" type="number" min="512"
-                            max="2147483647" step="1" value="1024" required disabled>
+                        <input id="new-inference-context-size" name="context_size" type="number" min="512" max="131072"
+                            step="1" value="1024" required disabled>
                     </div>
-                </div>
-                <div class="inference-create-identity">
-                    <label for="new-inference-instance-id">Instance ID</label>
-                    <input id="new-inference-instance-id" name="instance_id" type="text" required
-                        pattern="[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?" maxlength="63" autocomplete="off"
-                        placeholder="gpu-1-model-name" aria-describedby="new-inference-instance-id-help" disabled>
-                    <p id="new-inference-instance-id-help" class="audit-line">Suggested from the selected
-                        resources and model. You can edit it; the ID does not change compute allocation.</p>
-                    <button id="create-inference-instance" type="submit" aria-describedby="new-inference-create-status"
-                        disabled>Create</button>
+                    <div class="inference-create-actions">
+                        <button id="create-inference-instance" type="submit"
+                            aria-describedby="new-inference-create-status" disabled>Create</button>
+                    </div>
                 </div>
                 <p id="new-inference-create-status" class="audit-line" role="status" aria-live="polite">Loading
                     inference permissions, model availability, and GPU capacity.</p>
@@ -156,6 +125,30 @@
                     scheduler RAM and GPU resource availability. GPU VRAM availability is unavailable until
                     eligible-node
                     VRAM inventory is exposed.</p>
+            </form>
+            <form id="model-download-form" class="shared-model-download">
+                <h3>Download to shared storage</h3>
+                <p id="model-catalog-status" class="audit-line model-catalog-status" role="status" aria-live="polite">
+                    Loading model catalog...</p>
+                <div class="shared-download-fields">
+                    <div class="shared-download-url">
+                        <label for="model-download-url">Hugging Face model file URL</label>
+                        <input id="model-download-url" name="model_url" type="url" required maxlength="4096"
+                            autocomplete="off" aria-describedby="model-download-help" disabled>
+                    </div>
+                    <div class="shared-download-filename">
+                        <label for="model-download-filename">Save as</label>
+                        <input id="model-download-filename" name="model_filename" type="text" required
+                            pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf" maxlength="204" list="available-models"
+                            autocomplete="off" disabled>
+                        <datalist id="available-models"></datalist>
+                    </div>
+                    <button class="download-model" type="submit" disabled>Download</button>
+                    <p id="model-download-help" class="audit-line">The verified GGUF is added to shared storage.
+                        Assign it to an instance separately with Apply model.</p>
+                </div>
+                <p id="download-status" class="download-status" role="status" aria-live="polite">No download requested.
+                </p>
             </form>
             <template id="inference-instance-template">
                 <form class="inference-instance" data-instance="">
@@ -190,7 +183,7 @@
                         </div>
                         <div class="config-controls">
                             <input id="context-size" class="instance-context-input" name="context_size" type="number"
-                                min="512" max="2147483647" step="1" required disabled>
+                                min="512" max="131072" step="1" required disabled>
                             <button class="apply-context-size" type="button" disabled>Apply context</button>
                         </div>
                         <p class="context-size-status audit-line" role="status" aria-live="polite"></p>

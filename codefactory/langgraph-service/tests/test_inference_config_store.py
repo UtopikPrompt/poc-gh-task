@@ -3,12 +3,14 @@ from uuid import uuid4
 
 import pytest
 
-from langgraph_service.inference_config import InferenceInstanceConfig
+from langgraph_service.inference_config import (
+    InferenceInstanceConfig,
+    inference_service_name,
+)
 from langgraph_service.storage.inference_config_store import (
     PostgresInferenceInstanceConfigStore,
     WORKLOAD_CONTEXT_MEMORY_FAILURE,
     WORKLOAD_INSUFFICIENT_CPU_FAILURE,
-    WORKLOAD_INSUFFICIENT_MEMORY_FAILURE,
 )
 
 
@@ -67,9 +69,17 @@ def test_inference_runtime_options_allow_gpu_cpu_and_combined_resources():
         gpu_count=2,
         cpu_enabled=False,
         model_filename=GPU_MODEL,
-        context_size=65536,
+        context_size=131072,
     )
-    assert gpu.context_size == 65536
+    assert gpu.context_size == 131072
+    with pytest.raises(ValueError):
+        InferenceInstanceConfig(
+            instance_id="gpu-too-large",
+            gpu_count=1,
+            cpu_enabled=False,
+            model_filename=GPU_MODEL,
+            context_size=131073,
+        )
     assert gpu.threads is None
 
     combined = InferenceInstanceConfig(
@@ -85,6 +95,26 @@ def test_inference_runtime_options_allow_gpu_cpu_and_combined_resources():
     assert combined.cpu_enabled is True
     assert combined.memory_request_gib == 12
     assert combined.threads == 8
+    combined_large_context = InferenceInstanceConfig(
+        instance_id="combined-large-context",
+        gpu_count=1,
+        cpu_enabled=True,
+        model_filename=GPU_MODEL,
+        memory_request_gib=12,
+        context_size=131072,
+        threads=8,
+    )
+    assert combined_large_context.context_size == 131072
+    with pytest.raises(ValueError):
+        InferenceInstanceConfig(
+            instance_id="combined-too-large",
+            gpu_count=1,
+            cpu_enabled=True,
+            model_filename=GPU_MODEL,
+            memory_request_gib=12,
+            context_size=131073,
+            threads=8,
+        )
 
     cpu_large_context = InferenceInstanceConfig(
         instance_id="cpu-new",
@@ -95,6 +125,15 @@ def test_inference_runtime_options_allow_gpu_cpu_and_combined_resources():
         threads=2,
     )
     assert cpu_large_context.context_size == 65536
+    with pytest.raises(ValueError):
+        InferenceInstanceConfig(
+            instance_id="cpu-new",
+            gpu_count=0,
+            cpu_enabled=True,
+            model_filename=CPU_MODEL,
+            context_size=65537,
+            threads=2,
+        )
     cpu_many_threads = InferenceInstanceConfig(
         instance_id="cpu-new",
         gpu_count=0,
@@ -120,7 +159,7 @@ def test_inference_runtime_options_allow_gpu_cpu_and_combined_resources():
         gpu_count=0,
         cpu_enabled=True,
         model_filename=CPU_MODEL,
-        context_size=4096,
+        context_size=65536,
         threads=4,
     )
     assert cpu.gpu_count == 0
@@ -132,6 +171,12 @@ def test_inference_runtime_options_allow_gpu_cpu_and_combined_resources():
             cpu_enabled=False,
             model_filename=CPU_MODEL,
         )
+
+
+def test_new_instance_names_are_compact_and_keep_legacy_resource_names():
+    assert inference_service_name("ab234567cd") == "llama-cpp-server-ab234567cd"
+    assert inference_service_name("gpu") == "llama-cpp-server"
+    assert inference_service_name("cpu") == "llama-cpp-server-cpu"
 
 
 def test_inference_config_store_reads_both_instances_and_updates_only_one():
@@ -146,7 +191,7 @@ def test_inference_config_store_reads_both_instances_and_updates_only_one():
                 "threads": 2,
                 "version": 0,
                 "rollout_status": "not_requested",
-                "context_size": 65536,
+                "context_size": 16384,
                 "workload_status": "ready",
                 "updated_at": None,
                 "updated_by": None,
@@ -261,7 +306,7 @@ def test_inference_config_store_reads_both_instances_and_updates_only_one():
     assert saved.version == 1
     assert saved.updated_by == "owner"
     assert saved.config.rollout_status == "pending"
-    assert saved.config.context_size == 65536
+    assert saved.config.context_size == 16384
     assert saved.config.rollout_request_id is not None
     assert current["gpu"].config.model_filename == "new-model.gguf"
     assert current["cpu"].config.model_filename == CPU_MODEL
@@ -445,9 +490,9 @@ def test_context_update_persists_and_queues_workload_ensure():
     store = PostgresInferenceInstanceConfigStore(
         "postgresql://test", connection_factory=lambda *_args, **_kwargs: Connection()
     )
-    updated = store.update_context_size("gpu", 65536, updated_by="owner")
+    updated = store.update_context_size("gpu", 16384, updated_by="owner")
 
-    assert updated.config.context_size == 65536
+    assert updated.config.context_size == 16384
     assert updated.config.workload_status == "provisioning"
     assert updated.version == 4
     assert updated.updated_by == "owner"
@@ -459,7 +504,7 @@ def test_context_update_persists_and_queues_workload_ensure():
     )
 
 
-def test_context_update_accepts_cpu_context_above_previous_limit():
+def test_context_update_accepts_cpu_context_at_profile_limit():
     state = {
         "row": {
             "instance_id": "cpu",
@@ -511,7 +556,7 @@ def test_context_update_accepts_cpu_context_above_previous_limit():
     store = PostgresInferenceInstanceConfigStore(
         "postgresql://test", connection_factory=lambda *_args, **_kwargs: Connection()
     )
-    store.update_context_size("cpu", 65536, updated_by="owner")
+    store.update_context_size("cpu", 4096, updated_by="owner")
     assert state["outbox"]
 
 
@@ -647,7 +692,7 @@ def test_inference_config_store_creates_and_soft_deletes_instances_safely():
     )
     created = store.create(
         InferenceInstanceConfig(
-            instance_id="gpu-extra",
+            instance_id="ab234567cd",
             gpu_count=1,
             cpu_enabled=False,
             model_filename=GPU_MODEL,
@@ -661,8 +706,8 @@ def test_inference_config_store_creates_and_soft_deletes_instances_safely():
     assert created.config.workload_status == "provisioning"
     assert created.config.context_size == 1024
     assert created.config.threads is None
-    assert state["workload_events"][-1][1:] == ("gpu-extra",)
-    with pytest.raises(ValueError, match="inference instance already exists"):
+    assert state["workload_events"][-1][1:] == ("ab234567cd",)
+    with pytest.raises(ValueError):
         store.create(
             InferenceInstanceConfig(
                 instance_id="gpu-extra",
@@ -672,36 +717,46 @@ def test_inference_config_store_creates_and_soft_deletes_instances_safely():
             ),
             created_by="owner",
         )
+    with pytest.raises(ValueError, match="inference instance already exists"):
+        store.create(
+            InferenceInstanceConfig(
+                instance_id="ab234567cd",
+                gpu_count=1,
+                cpu_enabled=False,
+                model_filename=GPU_MODEL,
+            ),
+            created_by="owner",
+        )
 
-    state["rows"]["gpu-extra"]["download_status"] = "downloading"
+    state["rows"]["ab234567cd"]["download_status"] = "downloading"
     with pytest.raises(ValueError, match="inference model download is active"):
-        store.delete("gpu-extra")
-    state["rows"]["gpu-extra"]["download_status"] = "ready"
-    state["rows"]["gpu-extra"]["rollout_status"] = "pending"
+        store.delete("ab234567cd")
+    state["rows"]["ab234567cd"]["download_status"] = "ready"
+    state["rows"]["ab234567cd"]["rollout_status"] = "pending"
     with pytest.raises(ValueError, match="inference model rollout is active"):
-        store.delete("gpu-extra")
-    state["rows"]["gpu-extra"]["rollout_status"] = "not_requested"
-    state["rows"]["gpu-extra"]["workload_status"] = "provisioning"
-    store.delete("gpu-extra")
+        store.delete("ab234567cd")
+    state["rows"]["ab234567cd"]["rollout_status"] = "not_requested"
+    state["rows"]["ab234567cd"]["workload_status"] = "provisioning"
+    store.delete("ab234567cd")
 
-    assert "gpu-extra" not in store.get_all()
-    assert state["rows"]["gpu-extra"]["is_active"] is False
-    assert state["rows"]["gpu-extra"]["workload_status"] == "deleting"
+    assert "ab234567cd" not in store.get_all()
+    assert state["rows"]["ab234567cd"]["is_active"] is False
+    assert state["rows"]["ab234567cd"]["workload_status"] == "deleting"
     with pytest.raises(ValueError, match="inference workload deletion is active"):
-        store.delete("gpu-extra")
-    state["rows"]["gpu-extra"]["workload_status"] = "failed"
-    store.delete("gpu-extra")
-    assert state["rows"]["gpu-extra"]["workload_status"] == "deleting"
+        store.delete("ab234567cd")
+    state["rows"]["ab234567cd"]["workload_status"] = "failed"
+    store.delete("ab234567cd")
+    assert state["rows"]["ab234567cd"]["workload_status"] == "deleting"
     with pytest.raises(ValueError, match="unknown inference instance"):
         store.update(
-            "gpu-extra",
+            "ab234567cd",
             GPU_MODEL,
             updated_by="owner",
         )
-    state["rows"]["gpu-extra"]["workload_status"] = "deleted"
+    state["rows"]["ab234567cd"]["workload_status"] = "deleted"
     recreated = store.create(
         InferenceInstanceConfig(
-            instance_id="gpu-extra",
+            instance_id="ab234567cd",
             gpu_count=1,
             cpu_enabled=True,
             model_filename=GPU_MODEL,
@@ -714,8 +769,8 @@ def test_inference_config_store_creates_and_soft_deletes_instances_safely():
     assert recreated.config.workload_status == "provisioning"
     assert recreated.config.context_size == 8192
     assert recreated.config.threads == 3
-    state["rows"]["gpu-extra"]["workload_status"] = "ready"
-    store.delete("gpu-extra")
+    state["rows"]["ab234567cd"]["workload_status"] = "ready"
+    store.delete("ab234567cd")
     store.delete("gpu")
     store.delete("cpu")
     assert not store.get_all()
@@ -730,6 +785,7 @@ def test_inference_workload_queue_claims_and_acknowledges_with_a_lease():
         "queries": [],
         "executions": [],
         "lease_active": True,
+        "attempts": 3,
     }
 
     class Cursor:
@@ -752,8 +808,8 @@ def test_inference_workload_queue_claims_and_acknowledges_with_a_lease():
                     "instance_id": "gpu-secondary",
                     "gpu_count": 2,
                     "cpu_enabled": True,
-                    "operation": "ensure",
-                    "attempts": 2,
+                    "operation": state.get("operation", "ensure"),
+                    "attempts": state["attempts"] - 1,
                     "model_filename": GPU_MODEL,
                     "memory_request_gib": 56,
                     "context_size": 8192,
@@ -762,11 +818,12 @@ def test_inference_workload_queue_claims_and_acknowledges_with_a_lease():
             if "completed_lease_token" in state["query"]:
                 return {
                     "instance_id": "gpu-secondary",
-                    "operation": "ensure",
+                    "operation": state.get("operation", "ensure"),
                     "status": "leased",
                     "lease_token": lease_token,
                     "completed_lease_token": None,
                     "lease_active": state["lease_active"],
+                    "attempts": state["attempts"],
                 }
             return None
 
@@ -794,11 +851,15 @@ def test_inference_workload_queue_claims_and_acknowledges_with_a_lease():
     assert claim.attempts == 3
     assert claim.context_size == 8192
     assert claim.threads == 3
-    assert "FOR UPDATE OF event, config SKIP LOCKED" in state["queries"][0]
-    assert "event.operation = 'ensure' AND config.is_active" in state["queries"][0]
-    assert "event.operation = 'delete' AND NOT config.is_active" in state["queries"][0]
-    assert "active_event.lease_until > now()" in state["queries"][0]
-    assert state["queries"][1].find("lease_until") > 0
+    claim_query = state["queries"][1]
+    assert "attempts >= %s" in state["queries"][0]
+    assert "status = 'failed'" in state["queries"][0]
+    assert "FOR UPDATE OF event, config SKIP LOCKED" in claim_query
+    assert "event.attempts < %s" in claim_query
+    assert "event.operation = 'ensure' AND config.is_active" in claim_query
+    assert "event.operation = 'delete' AND NOT config.is_active" in claim_query
+    assert "active_event.lease_until > now()" in claim_query
+    assert state["queries"][2].find("lease_until") > 0
 
     assert (
         store.acknowledge_workload(event_id, lease_token, succeeded=True) == "succeeded"
@@ -812,21 +873,51 @@ def test_inference_workload_queue_claims_and_acknowledges_with_a_lease():
             succeeded=False,
             failure_reason="context_memory",
         )
-        == "retrying"
+        == "failed"
     )
     assert state["executions"][-1][1][1] == WORKLOAD_CONTEXT_MEMORY_FAILURE
 
+    for attempts, retry_delay in ((1, 30), (2, 60), (3, 120), (4, 240)):
+        state["attempts"] = attempts
+        assert (
+            store.acknowledge_workload(
+                event_id,
+                lease_token,
+                succeeded=False,
+                failure_reason="insufficient_cpu",
+            )
+            == "retrying"
+        )
+        assert state["executions"][-1][1][1] == WORKLOAD_INSUFFICIENT_CPU_FAILURE
+        assert state["executions"][-2][1][3] == retry_delay
+        assert state["executions"][-1][1][0] == "provisioning"
+
+    state["attempts"] = 3
+    state["operation"] = "delete"
     assert (
         store.acknowledge_workload(
             event_id,
             lease_token,
             succeeded=False,
-            failure_reason="insufficient_cpu",
+            failure_reason="transient",
         )
         == "retrying"
     )
-    assert state["executions"][-1][1][1] == WORKLOAD_INSUFFICIENT_CPU_FAILURE
+    assert state["executions"][-1][1][0] == "deleting"
 
+    state["attempts"] = 3
+    assert (
+        store.acknowledge_workload(
+            event_id,
+            lease_token,
+            succeeded=False,
+            failure_reason="insufficient_gpu",
+        )
+        == "retrying"
+    )
+    assert "GPU capacity" in state["executions"][-1][1][1]
+
+    state["attempts"] = 5
     assert (
         store.acknowledge_workload(
             event_id,
@@ -834,9 +925,9 @@ def test_inference_workload_queue_claims_and_acknowledges_with_a_lease():
             succeeded=False,
             failure_reason="insufficient_memory",
         )
-        == "retrying"
+        == "failed"
     )
-    assert state["executions"][-1][1][1] == WORKLOAD_INSUFFICIENT_MEMORY_FAILURE
+    assert "after 5 attempts" in state["executions"][-1][1][1]
 
     state["lease_active"] = False
     with pytest.raises(ValueError, match="inference workload lease is stale"):

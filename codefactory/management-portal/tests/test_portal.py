@@ -615,9 +615,20 @@ def test_workflow_dashboard_page_is_served_by_management_portal(tmp_path):
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert "Codefactory workflow state" in response.text
+    for page in (response, settings_page, inference_page):
+        assert page.text.index('href="/inference"') < page.text.index(
+            'href="/settings"'
+        )
     assert "/management-portal/assets/portal.css" in response.text
     assert "/management-portal/assets/portal.js" in response.text
     assert 'id="live-status"' in response.text
+    assert 'id="refresh" type="button">Refresh</button>' in response.text
+    assert response.text.count('id="refresh"') == 1
+    assert (
+        response.text.index("</header>")
+        < response.text.index('class="dashboard-status"')
+        < response.text.index('<section aria-labelledby="execution-heading"')
+    )
     assert "/settings" in response.text
     assert 'href="/inference">Inference</a>' in response.text
     assert 'href="/" aria-current="page"' in response.text
@@ -639,12 +650,15 @@ def test_workflow_dashboard_page_is_served_by_management_portal(tmp_path):
     assert 'href="/settings">LangGraph</a>' in inference_page.text
     assert (
         inference_page.text.index('id="inference-metrics-body"')
-        < inference_page.text.index('id="model-download-form"')
         < inference_page.text.index('id="inference-instance-create-form"')
+        < inference_page.text.index('id="model-download-form"')
     )
     assert 'id="inference-instance-template"' in inference_page.text
     assert 'id="inference-instance-create-form"' in inference_page.text
-    assert 'name="instance_id"' in inference_page.text
+    assert 'name="instance_id"' not in inference_page.text
+    assert 'id="new-inference-instance-id"' not in inference_page.text
+    assert "Instance ID" not in inference_page.text
+    assert "You can edit it" not in inference_page.text
     assert 'class="delete-inference-instance"' in inference_page.text
     assert 'class="workload-status"' not in inference_page.text
     assert ">Status</th>" in inference_page.text
@@ -660,6 +674,9 @@ def test_workflow_dashboard_page_is_served_by_management_portal(tmp_path):
         in inference_page.text
     )
     assert ">Create</button>" in inference_page.text
+    assert inference_page.text.index(">Create</button>") < inference_page.text.index(
+        ">Download</button>"
+    )
     assert 'id="new-inference-create-status"' in inference_page.text
     assert 'aria-describedby="new-inference-create-status"' in inference_page.text
     assert 'name="cpu_enabled"' in inference_page.text
@@ -712,8 +729,9 @@ def test_workflow_dashboard_page_is_served_by_management_portal(tmp_path):
     assert 'name="model_url"' in inference_page.text
     assert 'name="model_sha256"' not in inference_page.text
     assert 'data-instance="gpu"' not in inference_page.text
-    assert "CPU / GPU" in inference_page.text
+    assert "CPU / GPU" not in inference_page.text
     assert "RAM / VRAM" in inference_page.text
+    assert ">Sampled</th>" not in inference_page.text
     assert 'id="inference-metrics-body"' in inference_page.text
     assert 'id="model-profile"' not in inference_page.text
     assert "/management-portal/assets/settings.js" in settings_page.text
@@ -794,14 +812,32 @@ def test_workflow_dashboard_page_is_served_by_management_portal(tmp_path):
         "fetch(`/api/inference-model-downloads/${download.requestId}`"
         in settings_script.text
     )
+    assert "async function restoreActiveModelDownload()" in settings_script.text
+    assert "fetch('/api/inference-model-downloads/active'" in settings_script.text
+    assert "restoreActiveModelDownload();" in settings_script.text
+    restore_handler = settings_script.text.split(
+        "async function restoreActiveModelDownload()", 1
+    )[1].split("async function requestInferenceModelDownload", 1)[0]
+    assert "if (!canEditInference) return;" in restore_handler
+    assert "modelFilename: record.request.model_filename" in restore_handler
+    assert "record.request.model_url" not in restore_handler
+    assert "loadInferenceInstances().then(() =>" in settings_script.text
     assert "workloadActive" in settings_script.text
     assert (
         "if (downloadBecameTerminal || rolloutActive || workloadActive)"
         in settings_script.text
     )
     assert "function showToast(message, state = 'info')" in settings_script.text
-    assert "CPU: ${cpu} | GPU: ${gpu}" in settings_script.text
-    assert "RAM: ${ram} | VRAM used: ${used}; total: ${total}" in settings_script.text
+    assert "CPU: ${cpu} | GPU: ${gpu}" not in settings_script.text
+    assert "hasGpu ? `RAM: ${ram} | VRAM: ${used} / ${total}`" in settings_script.text
+    assert (
+        "RAM request: ${form?.dataset.memoryRequestGiB || 'Unknown'} GiB"
+        in settings_script.text
+    )
+    assert "className = 'inference-status-details'" in settings_script.text
+    assert "statusDetails.append(statusSummary, statusDetail)" in settings_script.text
+    assert "document.createElement('details')" in settings_script.text
+    assert "document.createElement('summary')" in settings_script.text
     assert (
         "GPU VRAM availability: unavailable; eligible-node VRAM inventory is not exposed."
         in settings_script.text
@@ -895,7 +931,7 @@ def test_inference_gpu_resources_use_accessible_compact_checkbox_picker(tmp_path
     )
     assert "newInferenceMemoryRequest.max = '128'" in compute_controls
     create_state = script.split("function updateInferenceCreateState()", 1)[1].split(
-        "function suggestInferenceInstanceId()", 1
+        "function generateInferenceInstanceId()", 1
     )[0]
     assert "cpuEnabled && (!Number.isInteger(memoryRequestGiB)" in create_state
     assert "newInferenceGpuToggle.disabled = !canEditInference" in compute_controls
@@ -952,8 +988,10 @@ def test_inference_model_selection_builds_accessible_single_choice_dropdown(tmp_
     )
     assert 'name="cpu_enabled"' in inference_page.text
     assert 'id="new-inference-gpu-options"' in inference_page.text
-    assert 'max="2147483647"' in inference_page.text
-    assert 'placeholder="gpu-1-model-name"' in inference_page.text
+    assert 'max="131072"' in inference_page.text
+    assert "Configured / requested" in inference_page.text
+    assert "RAM / VRAM usage" in inference_page.text
+    assert 'placeholder="7k4m2q9r5x"' not in inference_page.text
     assert "instanceId.startsWith('gpu')" not in settings_script.text
     assert "cpu_enabled: newInferenceCpuEnabled.checked" in settings_script.text
     assert (
@@ -973,7 +1011,10 @@ def test_inference_model_selection_builds_accessible_single_choice_dropdown(tmp_
         "Context size must be an integer from 512 to ${maximumContextSize.toLocaleString()} tokens for the selected resources."
         in settings_script.text
     )
-    assert "const maximumContextSize = 2147483647;" in settings_script.text
+    assert (
+        "const maximumContextSize = gpuCount > 0 ? 131072 : 65536;"
+        in settings_script.text
+    )
     assert (
         "Kubernetes decides whether a request can be scheduled" in settings_script.text
     )
@@ -1046,29 +1087,45 @@ def test_inference_model_selection_builds_accessible_single_choice_dropdown(tmp_
     assert "select.append(option)" in render_selection
 
 
-def test_inference_gpu_create_payload_accepts_context_65536():
+def test_inference_gpu_create_payload_accepts_context_131072():
     payload = {
-        "instance_id": "inference-gpu-2",
+        "instance_id": "ab234567cd",
         "gpu_count": 2,
         "cpu_enabled": False,
         "model_filename": "Ornith-1.5-35B-Q4_K_M.gguf",
         "memory_request_gib": 8,
-        "context_size": 65536,
+        "context_size": 131072,
     }
 
     created_config = InferenceInstanceCreatePayload.model_validate(payload)
 
-    assert created_config.instance_id == "inference-gpu-2"
+    assert created_config.instance_id == "ab234567cd"
     assert created_config.gpu_count == 2
     assert created_config.cpu_enabled is False
     assert created_config.memory_request_gib is None
     assert created_config.threads is None
-    assert created_config.context_size == 65536
+    assert created_config.context_size == 131072
+
+
+def test_inference_hybrid_create_payload_accepts_context_131072():
+    payload = {
+        "instance_id": "ab234567cd",
+        "gpu_count": 1,
+        "cpu_enabled": True,
+        "model_filename": "Ornith-1.5-35B-Q4_K_M.gguf",
+        "memory_request_gib": 12,
+        "context_size": 131072,
+        "threads": 3,
+    }
+
+    created_config = InferenceInstanceCreatePayload.model_validate(payload)
+
+    assert created_config.context_size == 131072
 
 
 def test_inference_cpu_create_payload_accepts_context_65536():
     payload = {
-        "instance_id": "inference-cpu-large-context",
+        "instance_id": "ef234567ab",
         "gpu_count": 0,
         "cpu_enabled": True,
         "model_filename": "Ornith-1.5-35B-Q4_K_M.gguf",
@@ -1081,6 +1138,50 @@ def test_inference_cpu_create_payload_accepts_context_65536():
 
     assert created_config.context_size == 65536
     assert created_config.threads == 2
+
+
+@pytest.mark.parametrize(
+    "instance_id", ["inference-gpu-2", "ab234567c0", "AB234567CD", "ab234567c"]
+)
+def test_inference_create_payload_requires_ten_lowercase_base32_characters(instance_id):
+    with pytest.raises(ValueError):
+        InferenceInstanceCreatePayload.model_validate(
+            {
+                "instance_id": instance_id,
+                "gpu_count": 1,
+                "cpu_enabled": False,
+                "model_filename": "model.gguf",
+                "context_size": 1024,
+            }
+        )
+
+
+def test_inference_create_payload_rejects_context_above_gpu_profile_limit():
+    with pytest.raises(ValueError):
+        InferenceInstanceCreatePayload.model_validate(
+            {
+                "instance_id": "ab234567cd",
+                "gpu_count": 1,
+                "cpu_enabled": False,
+                "model_filename": "model.gguf",
+                "context_size": 131073,
+            }
+        )
+
+
+def test_inference_create_payload_rejects_context_above_cpu_profile_limit():
+    with pytest.raises(ValueError):
+        InferenceInstanceCreatePayload.model_validate(
+            {
+                "instance_id": "ab234567cd",
+                "gpu_count": 0,
+                "cpu_enabled": True,
+                "memory_request_gib": 8,
+                "threads": 2,
+                "model_filename": "model.gguf",
+                "context_size": 65537,
+            }
+        )
 
 
 @pytest.mark.parametrize(
@@ -1117,12 +1218,12 @@ def test_inference_create_api_uses_ram_for_cpu_enabled_profiles(tmp_path, resour
 
     app.state.langgraph_http_transport = httpx.MockTransport(langgraph_response)
     payload = {
-        "instance_id": "inference-profile-test",
+        "instance_id": "gh234567cd",
         "model_filename": "test-model.gguf",
         "memory_request_gib": 999
         if resources["gpu_count"] > 0 and not resources["cpu_enabled"]
         else 12,
-        "context_size": 8192,
+        "context_size": 16384 if resources["gpu_count"] > 0 else 4096,
         **resources,
     }
 
@@ -1964,7 +2065,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
         if request.method == "POST":
             assert request.url.path == "/internal/management/inference-instances"
             assert json.loads(request.content) == {
-                "instance_id": "worker-blue",
+                "instance_id": "ab234567cd",
                 "gpu_count": 1,
                 "cpu_enabled": True,
                 "model_filename": "new-gpu-model.gguf",
@@ -1977,7 +2078,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
                 201,
                 json={
                     "config": {
-                        "instance_id": "worker-blue",
+                        "instance_id": "ab234567cd",
                         "gpu_count": 1,
                         "cpu_enabled": True,
                         "model_filename": "new-gpu-model.gguf",
@@ -2002,7 +2103,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
             )
         if request.url.path.endswith("/context"):
             assert json.loads(request.content) == {
-                "context_size": 32768,
+                "context_size": 16384,
                 "updated_by": "verified-owner",
             }
             return httpx.Response(
@@ -2014,7 +2115,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
                         "cpu_enabled": True,
                         "model_filename": "second-gpu.gguf",
                         "memory_request_gib": 56,
-                        "context_size": 32768,
+                        "context_size": 16384,
                         "threads": 3,
                         "workload_status": "provisioning",
                         "rollout_status": "not_requested",
@@ -2130,7 +2231,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
             "/api/inference-instances",
             headers={"Origin": "https://testserver"},
             json={
-                "instance_id": "worker-blue",
+                "instance_id": "ab234567cd",
                 "gpu_count": 1,
                 "cpu_enabled": True,
                 "model_filename": "new-gpu-model.gguf",
@@ -2151,7 +2252,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
         updated_context = client.put(
             "/api/inference-instances/gpu-secondary/context",
             headers={"Origin": "https://testserver"},
-            json={"context_size": 32768},
+            json={"context_size": 16384},
         )
         invalid_context = client.put(
             "/api/inference-instances/gpu-secondary/context",
@@ -2167,7 +2268,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
             "/api/inference-instances",
             headers={"Origin": "https://testserver"},
             json={
-                "instance_id": "worker-blue",
+                "instance_id": "ab234567cd",
                 "gpu_count": 1,
                 "cpu_enabled": True,
                 "model_filename": "new-gpu-model.gguf",
@@ -2180,7 +2281,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
             "/api/inference-instances",
             headers={"Origin": "https://testserver"},
             json={
-                "instance_id": "worker-blue",
+                "instance_id": "ab234567cd",
                 "gpu_count": 1,
                 "cpu_enabled": True,
                 "model_filename": "not-present.gguf",
@@ -2193,7 +2294,7 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
             "/api/inference-instances",
             headers={"Origin": "https://testserver"},
             json={
-                "instance_id": "worker-red",
+                "instance_id": "ef234567ab",
                 "gpu_count": 1,
                 "cpu_enabled": False,
                 "model_filename": "new-gpu-model.gguf",
@@ -2243,12 +2344,12 @@ def test_inference_instance_api_is_owner_only_and_forwards_scoped_updates(tmp_pa
         "second-cpu.gguf",
     ]
     assert updated.json()["config"]["model_filename"] == "new-gpu-model.gguf"
-    assert updated_context.json()["config"]["context_size"] == 32768
+    assert updated_context.json()["config"]["context_size"] == 16384
     assert updated_context.json()["config"]["workload_status"] == "provisioning"
     assert invalid_context.status_code == 422
     assert unavailable_update.status_code == 422
     assert created.status_code == 200
-    assert created.json()["config"]["instance_id"] == "worker-blue"
+    assert created.json()["config"]["instance_id"] == "ab234567cd"
     assert created.json()["config"]["gpu_count"] == 1
     assert created.json()["config"]["cpu_enabled"] is True
     assert invalid_create.status_code == 422
@@ -2334,7 +2435,42 @@ def test_model_download_and_metrics_routes_enforce_owner_and_project_status(tmp_
                     "updated_at": "2026-11-04T12:00:00+00:00",
                 },
             )
+        if request.url.path.endswith("/active"):
+            assert request.url.params["requested_by"] == "verified-owner"
+            return httpx.Response(
+                200,
+                json={
+                    "request": {
+                        "request_id": request_id,
+                        "model_filename": "model.gguf",
+                        "requested_by": "verified-owner",
+                        "status": "downloading",
+                        "public_error": None,
+                        "attempts": 1,
+                        "created_at": "2026-11-04T12:00:00+00:00",
+                        "updated_at": "2026-11-04T12:01:00+00:00",
+                    }
+                },
+            )
+        if request.url.path.endswith("/latest-failed"):
+            assert request.url.params["requested_by"] == "verified-owner"
+            return httpx.Response(
+                200,
+                json={
+                    "request": {
+                        "request_id": request_id,
+                        "model_filename": "model.gguf",
+                        "requested_by": "verified-owner",
+                        "status": "failed",
+                        "public_error": "Model download stopped after 5 worker attempts; check worker health and submit a new request to retry.",
+                        "attempts": 5,
+                        "created_at": "2026-11-04T12:00:00+00:00",
+                        "updated_at": "2026-11-04T12:01:00+00:00",
+                    }
+                },
+            )
         if request.url.path.endswith(request_id):
+            assert request.url.params["requested_by"] == "verified-owner"
             return httpx.Response(
                 200,
                 json={
@@ -2348,24 +2484,19 @@ def test_model_download_and_metrics_routes_enforce_owner_and_project_status(tmp_
                     "updated_at": "2026-11-04T12:01:00+00:00",
                 },
             )
+        if request.url.path.startswith(
+            "/internal/management/inference-model-downloads/"
+        ):
+            return httpx.Response(404, json={"detail": "not found"})
         return httpx.Response(
             200,
             json={
                 "instances": [
                     {
                         "instance_id": instance,
-                        "cpu_utilization_percent": {
-                            "value": None,
-                            "status": "unavailable",
-                        },
                         "ram_used_bytes": {"value": None, "status": "unavailable"},
-                        "gpu_utilization_percent": {
-                            "value": None,
-                            "status": "unavailable",
-                        },
                         "vram_used_bytes": {"value": None, "status": "unavailable"},
                         "vram_total_bytes": {"value": None, "status": "unavailable"},
-                        "sampled_at": None,
                     }
                     for instance in ("gpu", "cpu", "gpu-secondary", "cpu-secondary")
                 ]
@@ -2386,6 +2517,7 @@ def test_model_download_and_metrics_routes_enforce_owner_and_project_status(tmp_
             },
         )
         member_status = client.get(f"/api/inference-model-downloads/{request_id}")
+        member_active = client.get("/api/inference-model-downloads/active")
         _login_as_owner(client, app)
         submitted = client.post(
             "/api/inference-model-downloads",
@@ -2413,21 +2545,50 @@ def test_model_download_and_metrics_routes_enforce_owner_and_project_status(tmp_
             },
         )
         status = client.get(f"/api/inference-model-downloads/{request_id}")
+        active_status = client.get("/api/inference-model-downloads/active")
+        latest_failed_status = client.get(
+            "/api/inference-model-downloads/latest-failed"
+        )
+        settings_script = client.get("/management-portal/assets/settings.js")
+        foreign_status = client.get(
+            "/api/inference-model-downloads/00000000-0000-0000-0000-000000000002"
+        )
         metrics = client.get("/api/inference-metrics")
 
     assert (
         member_read.status_code
         == member_submit.status_code
         == member_status.status_code
+        == member_active.status_code
         == 403
     )
-    assert submitted.status_code == status.status_code == metrics.status_code == 200
+    assert (
+        submitted.status_code
+        == status.status_code
+        == active_status.status_code
+        == latest_failed_status.status_code
+        == metrics.status_code
+        == 200
+    )
+    assert foreign_status.status_code == 404
     assert malformed.status_code == 422
     assert legacy_route.status_code == 404
     assert "credential-marker" not in malformed.text
     assert submitted.json()["status"] == "queued"
     assert "instance_id" not in submitted.json()
     assert status.json()["public_error"] == "Model artifact SHA-256 did not match."
+    assert active_status.json()["request"]["status"] == "downloading"
+    assert active_status.json()["request"]["model_filename"] == "model.gguf"
+    assert active_status.json()["request"]["requested_by"] == "verified-owner"
+    assert latest_failed_status.json()["request"]["status"] == "failed"
+    assert latest_failed_status.json()["request"]["attempts"] == 5
+    restore_handler = settings_script.text.split(
+        "async function restoreActiveModelDownload()", 1
+    )[1].split("async function requestInferenceModelDownload", 1)[0]
+    assert restore_handler.index("/api/inference-model-downloads/active") < (
+        restore_handler.index("/api/inference-model-downloads/latest-failed")
+    )
+    assert "model_url" not in active_status.json()["request"]
     assert [item["instance_id"] for item in metrics.json()["instances"]] == [
         "gpu",
         "cpu",
@@ -2439,10 +2600,13 @@ def test_model_download_and_metrics_routes_enforce_owner_and_project_status(tmp_
         "POST",
         "GET",
         "GET",
+        "GET",
+        "GET",
+        "GET",
     ]
 
 
-def test_inference_create_form_layout_and_instance_id_suggestion(tmp_path):
+def test_inference_create_form_layout_and_internal_instance_id_generation(tmp_path):
     app = _create_app(tmp_path)
 
     with TestClient(app, base_url="https://testserver") as client:
@@ -2453,6 +2617,12 @@ def test_inference_create_form_layout_and_instance_id_suggestion(tmp_path):
 
     assert inference_page.status_code == settings_script.status_code == 200
     assert stylesheet.status_code == 200
+    assert inference_page.text.index('id="inference-instance-create-form"') < (
+        inference_page.text.index('id="model-download-form"')
+    )
+    assert inference_page.text.index(">Create</button>") < inference_page.text.index(
+        ">Download</button>"
+    )
     stylesheet_text = stylesheet.text
     instance_card = inference_page.text.split(
         '<template id="inference-instance-template">', 1
@@ -2483,7 +2653,7 @@ def test_inference_create_form_layout_and_instance_id_suggestion(tmp_path):
         '<form id="inference-instance-create-form"', 1
     )[1].split("</form>", 1)[0]
     first_row = create_form.split('class="inference-create-settings"', 1)[1].split(
-        'class="inference-create-identity"', 1
+        'class="inference-create-actions"', 1
     )[0]
     first_row = " ".join(first_row.split())
     assert '<label for="new-inference-memory-request">RAM (GiB)</label>' in first_row
@@ -2500,6 +2670,11 @@ def test_inference_create_form_layout_and_instance_id_suggestion(tmp_path):
     assert "Each requested thread adds one CPU" in first_row
     assert "GPU-only uses the profile" in first_row
     assert "no memory limit is set" in first_row
+    create_settings = create_form.split('class="inference-create-settings"', 1)[
+        1
+    ].split('id="new-inference-create-status"', 1)[0]
+    assert 'class="inference-create-actions"' in create_settings
+    assert 'id="create-inference-instance"' in create_settings
     assert "new-inference-create-status" in create_form
     assert "inference-resource-availability" in create_form
     assert ".field-tooltip-container:hover .field-tooltip" in stylesheet_text
@@ -2516,17 +2691,9 @@ def test_inference_create_form_layout_and_instance_id_suggestion(tmp_path):
         < first_row.index('for="new-inference-context-size"')
     )
     assert 'id="new-inference-cpu-enabled"' in first_row
-    identity_form = create_form.split('class="inference-create-identity"', 1)[1].split(
-        "</div>", 1
-    )[0]
-    assert (
-        identity_form.index('for="new-inference-instance-id"')
-        < identity_form.index('id="new-inference-instance-id"')
-        < identity_form.index('id="new-inference-instance-id-help"')
-        < identity_form.index('id="create-inference-instance"')
-    )
-    assert 'aria-describedby="new-inference-instance-id-help"' in create_form
-    assert "the ID does not change compute allocation" in create_form
+    assert 'name="instance_id"' not in create_form
+    assert 'id="new-inference-instance-id"' not in create_form
+    assert "suggested independently" not in create_form
 
     script = settings_script.text
     metrics_renderer = script.split("function renderInferenceMetrics(instances)", 1)[
@@ -2538,8 +2705,20 @@ def test_inference_create_form_layout_and_instance_id_suggestion(tmp_path):
     assert "['pending', 'rolling_out'].includes(rolloutStatus)" in metrics_renderer
     assert "inferenceInstanceForms.keys()" in metrics_renderer
     assert "metricsByInstance.keys()" in metrics_renderer
-    assert "className = 'workload-status'" in metrics_renderer
-    assert "className = 'rollout-status'" in metrics_renderer
+    assert "className = 'inference-status-indicator'" in metrics_renderer
+    assert "statusSummary.title = statusText" in metrics_renderer
+    assert "statusSummary.setAttribute('aria-label'" in metrics_renderer
+    assert "statusDetail.textContent = statusText" in metrics_renderer
+    assert "form.dataset.memoryRequestGiB" in script
+    assert "form.dataset.threads" in script
+    assert "form.dataset.cpuEnabled" in script
+    instance_toggle = script.split(
+        "function setInferenceInstanceToggle(button, instanceId, expanded)", 1
+    )[1].split("function renderInferenceMetrics(instances)", 1)[0]
+    assert "button.textContent = instanceId.toUpperCase()" in instance_toggle
+    assert "details)" not in instance_toggle
+    assert "hasGpu ? `RAM: ${ram} | VRAM: ${used} / ${total}`" in metrics_renderer
+    assert "detailsCell.colSpan = 4" in metrics_renderer
     assert "toggle.type = 'button'" in metrics_renderer
     assert "toggle.setAttribute('aria-controls', detailsId)" in metrics_renderer
     assert (
@@ -2549,77 +2728,73 @@ def test_inference_create_form_layout_and_instance_id_suggestion(tmp_path):
     assert "inferenceMetricsBody.append(row, detailsRow)" in metrics_renderer
     assert "expandedInstanceIds.has(instanceId)" in metrics_renderer
     for metric_field in (
-        "cpu_utilization_percent",
-        "gpu_utilization_percent",
         "ram_used_bytes",
         "vram_used_bytes",
         "vram_total_bytes",
-        "sampled_at",
     ):
         assert metric_field in metrics_renderer
+    assert "cpu_utilization_percent" not in metrics_renderer
+    assert "gpu_utilization_percent" not in metrics_renderer
+    assert "sampled_at" not in metrics_renderer
+    assert "window.setInterval(loadInferenceMetrics, 15000)" not in script
+    assert "INFERENCE_METRICS_REFRESH_MS = 15000" in script
+    assert "INFERENCE_DOWNLOAD_REFRESH_MS = 3000" in script
+    assert "INFERENCE_POLL_MAX_BACKOFF_MS = 60000" in script
+    assert "function handleInferenceVisibilityChange()" in script
+    assert "if (document.hidden) return;" in script
+    assert "downloadPollPromise" in script
+    assert "inferenceMetricsLoadPromise" in script
+    assert "inferenceInstancesLoadPromise" in script
+    assert "requestVersion !== downloadStateVersion" in script
     assert "Context size unchanged." in script
-    suggestion = script.split("function suggestInferenceInstanceId()", 1)[1].split(
+    generator = script.split("function generateInferenceInstanceId()", 1)[1].split(
         "function updateInferenceComputeControls()", 1
     )[0]
-    assert "if (inferenceInstanceIdManuallyEdited) return" in suggestion
-    assert (
-        "newInferenceModel.value.replace(/\\.gguf$/i, '').toLowerCase()" in suggestion
-    )
-    assert ".replace(/[^a-z0-9]+/g, '-')" in suggestion
-    assert "Object.hasOwn(savedInferenceModels, candidate)" in suggestion
-    assert "for (let suffix = 2;" in suggestion
-    assert "candidateForSuffix(String(suffix))" in suggestion
+    assert "crypto.getRandomValues(new Uint8Array(10))" in generator
+    assert "'abcdefghijklmnopqrstuvwxyz234567'[byte & 31]" in generator
+    assert "Object.hasOwn(savedInferenceModels, candidate)" in generator
+    assert "return candidate;" in generator
+    assert "newInferenceInstanceId" not in script
+    assert "suggestInferenceInstanceId" not in script
+    assert "function refreshSuggestedInferenceInstanceId()" not in script
     compute_controls = script.split("function updateInferenceComputeControls()", 1)[
         1
     ].split("function setGpuSelectionOpen", 1)[0]
-    assert "suggestInferenceInstanceId();" in compute_controls
-    assert "inferenceInstanceIdManuallyEdited = true" in script
-    assert "inferenceInstanceIdManuallyEdited = false" in script
-    assert (
-        "newInferenceContextSize.addEventListener('input', suggestInferenceInstanceId)"
-        in script
-    )
-    assert (
-        "newInferenceThreads.addEventListener('input', suggestInferenceInstanceId)"
-        in script
-    )
-    assert (
-        "newInferenceModel.addEventListener('change', suggestInferenceInstanceId)"
-        in script
-    )
+    assert "updateInferenceCreateState();" in compute_controls
 
     create_handler = script.split("async function createInferenceInstance(event)", 1)[
         1
     ].split("async function deleteInferenceInstance", 1)[0]
     assert "gpu_count: gpuCount" in create_handler
     assert "cpu_enabled: newInferenceCpuEnabled.checked" in create_handler
-    assert "instance_id: newInferenceInstanceId.value" in create_handler
-    assert "instance_id.startsWith" not in create_handler
+    assert "const instanceId = generateInferenceInstanceId();" in create_handler
+    assert "instance_id: instanceId" in create_handler
+    assert "instance_id: newInferenceInstanceId.value" not in create_handler
+    assert (
+        "That generated instance ID was already in use. Retry to generate another."
+        in create_handler
+    )
 
     assert (
         "grid-template-columns: minmax(220px, 1.55fr) minmax(96px, 0.7fr) "
-        "minmax(150px, 1.1fr) minmax(240px, 1.8fr) minmax(120px, 0.8fr);"
+        "minmax(150px, 1.1fr) minmax(240px, 1.8fr) minmax(120px, 0.8fr) auto;"
         in stylesheet.text
     )
     assert "height: 38px;" in stylesheet.text
     assert "min-width: min(240px, 100%);" in stylesheet.text
     assert "@media (max-width: 600px)" in stylesheet.text
     assert "@media (min-width: 601px) and (max-width: 960px)" in stylesheet.text
-    identity_layout = stylesheet.text.split(".inference-create-identity {", 1)[1].split(
+    action_layout = stylesheet.text.split(".inference-create-actions {", 1)[1].split(
         ".gpu-selection {", 1
     )[0]
-    assert "grid-template-columns: minmax(0, 1fr) auto;" in identity_layout
-    assert "grid-row: 2;" in identity_layout
-    assert "align-self: center;" in identity_layout
-    assert "justify-self: end;" in identity_layout
+    assert "display: flex;" in action_layout
+    assert "justify-self: end;" in action_layout
     mobile_layout = stylesheet.text.split("@media (max-width: 600px)", 1)[1].split(
         "@media (min-width: 601px)", 1
     )[0]
     assert ".inference-create-settings" in mobile_layout
     assert "grid-template-columns: minmax(0, 1fr);" in mobile_layout
-    assert ".inference-create-identity button" in mobile_layout
-    assert "grid-row: 4;" in mobile_layout
-    assert "justify-self: end;" in mobile_layout
+    assert ".inference-create-identity" not in mobile_layout
     assert ".gpu-selection-panel[hidden]" in stylesheet.text
     title_layout = stylesheet.text.split(".inference-instance-title-row {", 1)[1].split(
         "}", 1

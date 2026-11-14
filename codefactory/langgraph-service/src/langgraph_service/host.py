@@ -28,6 +28,7 @@ from langgraph_service.inference_config import (
     GPU_MEMORY_REQUEST_GIB,
     InferenceInstance,
     InferenceInstanceConfig,
+    NewInferenceInstanceId,
     inference_service_url,
 )
 from langgraph_service.inference_metrics import PrometheusInferenceMetrics
@@ -46,10 +47,13 @@ from langgraph_service.storage.agent_roster_store import (
 from langgraph_service.storage.config_store import PostgresAgentConfigStore
 from langgraph_service.storage.inference_config_store import (
     PostgresInferenceInstanceConfigStore,
+    WORKLOAD_CAPACITY_EXHAUSTED,
+    WORKLOAD_CAPACITY_RETRY,
     WORKLOAD_CONTEXT_MEMORY_FAILURE,
-    WORKLOAD_FAILURE,
     WORKLOAD_INSUFFICIENT_CPU_FAILURE,
     WORKLOAD_INSUFFICIENT_MEMORY_FAILURE,
+    WORKLOAD_RUNTIME_FAILURE,
+    WORKLOAD_TRANSIENT_RETRY,
 )
 from langgraph_service.storage.model_download_store import (
     ModelDownloadRequest,
@@ -343,7 +347,7 @@ class InferenceInstanceUpdate(BaseModel):
 class InferenceInstanceContextUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    context_size: int = Field(strict=True, ge=512, le=131072)
     updated_by: str = Field(
         strict=True,
         min_length=1,
@@ -355,7 +359,7 @@ class InferenceInstanceContextUpdate(BaseModel):
 class InferenceInstanceCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    instance_id: InferenceInstance
+    instance_id: NewInferenceInstanceId
     gpu_count: int = Field(strict=True, ge=0, le=32)
     cpu_enabled: bool
     model_filename: str = Field(
@@ -364,7 +368,7 @@ class InferenceInstanceCreate(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf$",
     )
     memory_request_gib: int | None = Field(default=None, strict=True, ge=1, le=128)
-    context_size: int = Field(strict=True, ge=512, le=2147483647)
+    context_size: int = Field(strict=True, ge=512, le=131072)
     threads: int | None = Field(default=None, strict=True, ge=1)
     created_by: str = Field(
         strict=True,
@@ -390,6 +394,8 @@ class InferenceInstanceCreate(BaseModel):
     def validate_profile_limits(self) -> "InferenceInstanceCreate":
         if self.gpu_count == 0 and not self.cpu_enabled:
             raise ValueError("at least one compute resource must be selected")
+        if self.gpu_count == 0 and self.context_size > 65536:
+            raise ValueError("context size exceeds the CPU-only profile limit")
         if self.cpu_enabled and self.memory_request_gib is None:
             raise ValueError("RAM request is required when CPU is enabled")
         if self.cpu_enabled != (self.threads is not None):
@@ -435,6 +441,12 @@ class ModelDownloadRecord(BaseModel):
     attempts: int
     created_at: datetime
     updated_at: datetime
+
+
+class ModelDownloadActiveResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request: ModelDownloadRecord | None
 
 
 class ModelRolloutClaimPayload(BaseModel):
@@ -493,10 +505,16 @@ class InferenceWorkloadEvent(BaseModel):
     operation: Literal["ensure", "delete"]
     model_filename: str
     memory_request_gib: int = Field(ge=1, le=128)
-    context_size: int = Field(ge=512, le=2147483647)
+    context_size: int = Field(ge=512, le=131072)
     threads: int | None = Field(default=None, ge=1)
     lease_token: UUID
     attempts: int
+
+    @model_validator(mode="after")
+    def validate_context_profile(self) -> "InferenceWorkloadEvent":
+        if self.gpu_count == 0 and self.context_size > 65536:
+            raise ValueError("context size exceeds the CPU-only profile limit")
+        return self
 
 
 class InferenceWorkloadClaimResponse(BaseModel):
@@ -511,7 +529,16 @@ class InferenceWorkloadAcknowledgePayload(BaseModel):
     lease_token: UUID
     outcome: Literal["succeeded", "failed"]
     failure_reason: (
-        Literal["context_memory", "insufficient_cpu", "insufficient_memory"] | None
+        Literal[
+            "transient",
+            "invalid_configuration",
+            "runtime_failure",
+            "context_memory",
+            "insufficient_cpu",
+            "insufficient_gpu",
+            "insufficient_memory",
+        ]
+        | None
     ) = None
 
     @model_validator(mode="after")
@@ -527,7 +554,7 @@ class InferenceWorkloadAcknowledgeResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     event_id: UUID
-    status: Literal["succeeded", "retrying"]
+    status: Literal["succeeded", "retrying", "failed"]
 
 
 class MetricValue(BaseModel):
@@ -541,12 +568,9 @@ class InferenceInstanceMetrics(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     instance_id: InferenceInstance
-    cpu_utilization_percent: MetricValue
     ram_used_bytes: MetricValue
-    gpu_utilization_percent: MetricValue
     vram_used_bytes: MetricValue
     vram_total_bytes: MetricValue
-    sampled_at: datetime | None
 
 
 class InferenceMetricsResponse(BaseModel):
@@ -570,12 +594,15 @@ def _inference_instance_response(snapshot) -> dict[str, object]:
     ):
         config["rollout_error"] = ROLLOUT_FAILURE
     if config["workload_error"] is not None and config["workload_error"] not in {
-        WORKLOAD_FAILURE,
+        WORKLOAD_CAPACITY_EXHAUSTED,
+        WORKLOAD_CAPACITY_RETRY,
         WORKLOAD_CONTEXT_MEMORY_FAILURE,
         WORKLOAD_INSUFFICIENT_CPU_FAILURE,
         WORKLOAD_INSUFFICIENT_MEMORY_FAILURE,
+        WORKLOAD_RUNTIME_FAILURE,
+        WORKLOAD_TRANSIENT_RETRY,
     }:
-        config["workload_error"] = WORKLOAD_FAILURE
+        config["workload_error"] = WORKLOAD_RUNTIME_FAILURE
     return {
         "config": config,
         "version": snapshot.version,
@@ -1135,13 +1162,63 @@ def create_app() -> FastAPI:
         return _model_download_response(request)
 
     @app.get(
+        "/internal/management/inference-model-downloads/active",
+        response_model=ModelDownloadActiveResponse,
+        dependencies=[Depends(authenticate_internal)],
+    )
+    async def get_active_model_download_status(requested_by: str):
+        try:
+            request = await run_in_threadpool(
+                model_download_store.get_active_for_owner,
+                requested_by=requested_by,
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422, detail="model download owner was rejected"
+            ) from error
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="model download status unavailable"
+            ) from error
+        return {"request": _model_download_response(request) if request else None}
+
+    @app.get(
+        "/internal/management/inference-model-downloads/latest-failed",
+        response_model=ModelDownloadActiveResponse,
+        dependencies=[Depends(authenticate_internal)],
+    )
+    async def get_latest_failed_model_download_status(requested_by: str):
+        try:
+            request = await run_in_threadpool(
+                model_download_store.get_latest_failed_for_owner,
+                requested_by=requested_by,
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422, detail="model download owner was rejected"
+            ) from error
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="model download status unavailable"
+            ) from error
+        return {"request": _model_download_response(request) if request else None}
+
+    @app.get(
         "/internal/management/inference-model-downloads/{request_id}",
         response_model=ModelDownloadRecord,
         dependencies=[Depends(authenticate_internal)],
     )
-    async def get_model_download_status(request_id: UUID):
+    async def get_model_download_status(request_id: UUID, requested_by: str):
         try:
-            request = await run_in_threadpool(model_download_store.get, request_id)
+            request = await run_in_threadpool(
+                model_download_store.get_for_owner,
+                request_id,
+                requested_by=requested_by,
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422, detail="model download owner was rejected"
+            ) from error
         except Exception as error:
             raise HTTPException(
                 status_code=503, detail="model download status unavailable"
@@ -1255,7 +1332,11 @@ def create_app() -> FastAPI:
         try:
             snapshots = await run_in_threadpool(inference_config_store.get_all)
             return await run_in_threadpool(
-                inference_metrics.get_metrics, tuple(snapshots)
+                inference_metrics.get_metrics,
+                {
+                    instance_id: snapshot.config.gpu_count
+                    for instance_id, snapshot in snapshots.items()
+                },
             )
         except Exception as error:
             raise HTTPException(

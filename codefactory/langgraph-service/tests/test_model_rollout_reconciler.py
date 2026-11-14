@@ -2,9 +2,11 @@ import json
 from uuid import uuid4
 
 import httpx
+import pytest
 
 from langgraph_service.inference_config import inference_service_url
 from langgraph_service.model_rollout_reconciler import (
+    InferenceTransientError,
     ModelRolloutReconciler,
     _deployment_name,
 )
@@ -249,14 +251,14 @@ def test_workload_lifecycle_accepts_large_context_events(monkeypatch):
 
     delete_event = _workload_event(
         operation="delete",
-        instance_id="gpu-1-ctx-65536-ornith-1-5-35b-q4-k-m",
+        instance_id="gpu-1-ctx-16384-ornith-1-5-35b-q4-k-m",
     )
-    delete_event["context_size"] = 65536
+    delete_event["context_size"] = 16384
     ensure_event = _workload_event(
         operation="ensure",
-        instance_id="gpu-2-ctx-32768-ornith-1-5-35b-q4-k-m",
+        instance_id="gpu-2-ctx-16384-ornith-1-5-35b-q4-k-m",
     )
-    ensure_event["context_size"] = 32768
+    ensure_event["context_size"] = 16384
 
     assert reconciler.process_workload(delete_event) == "succeeded"
     assert reconciler.process_workload(ensure_event) == "succeeded"
@@ -268,7 +270,7 @@ def test_workload_lifecycle_accepts_large_context_events(monkeypatch):
             2,
             True,
             8,
-            32768,
+            16384,
             3,
         )
     ]
@@ -376,7 +378,8 @@ def test_reconciler_fails_ack_when_deployment_does_not_converge():
 
 def test_workload_create_waits_for_deployment_rollout_convergence(tmp_path):
     event = _workload_event()
-    event["context_size"] = 65536
+    event["instance_id"] = "ab234567cd"
+    event["context_size"] = 16384
     templates = tmp_path / "templates"
     _write_templates(templates)
     resources = {}
@@ -429,11 +432,11 @@ def test_workload_create_waits_for_deployment_rollout_convergence(tmp_path):
     assert reconciler.process_workload(event) == "succeeded"
     assert deployment_gets == 2
     created = resources[
-        "/apis/apps/v1/namespaces/inference/deployments/llama-cpp-server-gpu-secondary"
+        "/apis/apps/v1/namespaces/inference/deployments/llama-cpp-server-ab234567cd"
     ]
     assert (
         created["metadata"]["labels"]["codefactory.io/inference-instance"]
-        == "gpu-secondary"
+        == "ab234567cd"
     )
     assert created["spec"]["template"]["spec"]["containers"][0]["args"] == [
         "--model",
@@ -443,15 +446,15 @@ def test_workload_create_waits_for_deployment_rollout_convergence(tmp_path):
         "--tensor-split",
         "1,1",
         "--ctx-size",
-        "65536",
+        "16384",
         "--threads",
         "3",
     ]
     service = resources[
-        "/api/v1/namespaces/inference/services/llama-cpp-server-gpu-secondary"
+        "/api/v1/namespaces/inference/services/llama-cpp-server-ab234567cd"
     ]
     assert service["spec"]["selector"] == {
-        "app.kubernetes.io/name": "llama-cpp-server-gpu-secondary"
+        "app.kubernetes.io/name": "llama-cpp-server-ab234567cd"
     }
     assert service["spec"]["ports"][0]["port"] == 8080
     assert any(
@@ -765,6 +768,154 @@ def test_insufficient_cpu_failure_is_acknowledged_as_safe_category():
             "lease_token": event["lease_token"],
             "outcome": "failed",
             "failure_reason": "insufficient_cpu",
+        }
+    ]
+
+
+def test_insufficient_gpu_failure_is_detected_and_acknowledged_for_retry():
+    event = _workload_event(gpu_count=2, cpu_enabled=False, threads=None)
+    acknowledgments = []
+
+    def service(request):
+        acknowledgments.append(json.loads(request.read()))
+        return httpx.Response(
+            200, json={"event_id": event["event_id"], "status": "retrying"}
+        )
+
+    def kubernetes(request):
+        if request.url.path.endswith("/pods"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {
+                                "labels": {
+                                    "codefactory.io/inference-instance": event[
+                                        "instance_id"
+                                    ]
+                                }
+                            },
+                            "status": {
+                                "conditions": [
+                                    {
+                                        "type": "PodScheduled",
+                                        "status": "False",
+                                        "reason": "Unschedulable",
+                                        "message": "0/2 nodes: Insufficient nvidia.com/gpu",
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    reconciler = _reconciler(
+        httpx.MockTransport(service), httpx.MockTransport(kubernetes)
+    )
+
+    assert reconciler._has_insufficient_gpu_failure(event["instance_id"]) is True
+
+    def fail_workload(*_args):
+        from langgraph_service.model_rollout_reconciler import (
+            InferenceInsufficientGPUError,
+        )
+
+        raise InferenceInsufficientGPUError("scheduler detail is not forwarded")
+
+    reconciler._ensure_workload = fail_workload
+    assert reconciler.process_workload(event) == "retrying"
+    assert acknowledgments == [
+        {
+            "lease_token": event["lease_token"],
+            "outcome": "failed",
+            "failure_reason": "insufficient_gpu",
+        }
+    ]
+
+
+def test_transient_kubernetes_transport_failure_is_acknowledged_for_retry():
+    event = _workload_event()
+    acknowledgments = []
+
+    def service(request):
+        acknowledgments.append(json.loads(request.read()))
+        return httpx.Response(
+            200, json={"event_id": event["event_id"], "status": "retrying"}
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(service),
+        httpx.MockTransport(lambda _request: httpx.Response(404)),
+    )
+
+    def fail_workload(*_args):
+        raise httpx.ConnectError("internal address and credentials must not escape")
+
+    reconciler._ensure_workload = fail_workload
+
+    assert reconciler.process_workload(event) == "retrying"
+    assert acknowledgments == [
+        {
+            "lease_token": event["lease_token"],
+            "outcome": "failed",
+            "failure_reason": "transient",
+        }
+    ]
+
+
+def test_workload_deletion_deadline_is_a_transient_failure():
+    times = iter((0, 2))
+
+    def kubernetes(request):
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        return httpx.Response(
+            200,
+            json={
+                "metadata": {
+                    "labels": {
+                        "codefactory.io/managed-inference-workload": "true",
+                        "codefactory.io/inference-instance": "gpu-secondary",
+                    }
+                }
+            },
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(lambda _request: httpx.Response(200)),
+        httpx.MockTransport(kubernetes),
+        monotonic=lambda: next(times),
+    )
+
+    with pytest.raises(InferenceTransientError, match="deletion timed out"):
+        reconciler._delete_workload("gpu-secondary")
+
+
+def test_invalid_workload_configuration_is_acknowledged_as_terminal():
+    event = _workload_event()
+    event["context_size"] = 131073
+    acknowledgments = []
+
+    def service(request):
+        acknowledgments.append(json.loads(request.read()))
+        return httpx.Response(
+            200, json={"event_id": event["event_id"], "status": "failed"}
+        )
+
+    reconciler = _reconciler(
+        httpx.MockTransport(service),
+        httpx.MockTransport(lambda _request: httpx.Response(404)),
+    )
+
+    assert reconciler.process_workload(event) == "failed"
+    assert acknowledgments == [
+        {
+            "lease_token": event["lease_token"],
+            "outcome": "failed",
+            "failure_reason": "invalid_configuration",
         }
     ]
 

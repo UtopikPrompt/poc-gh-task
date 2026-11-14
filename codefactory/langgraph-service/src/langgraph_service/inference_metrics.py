@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import math
 import time
-from typing import Callable, Literal, Sequence
+from typing import Callable, Literal, Mapping
 
 import httpx
 
@@ -35,37 +34,27 @@ class PrometheusInferenceMetrics:
         self._timeout = timeout_seconds
 
     def get_metrics(
-        self, instance_ids: Sequence[InferenceInstance]
+        self, instance_gpu_counts: Mapping[InferenceInstance, int]
     ) -> dict[str, object]:
         instances = []
-        for instance_id in instance_ids:
+        for instance_id, gpu_count in instance_gpu_counts.items():
             pod = "llama-cpp-server-.+"
             selector = (
                 f'namespace="inference",inference_instance="{instance_id}",'
                 f'pod=~"{pod}",container="llama-server"'
             )
             samples = {
-                "cpu_utilization_percent": self._query(
-                    "100 * sum(rate(container_cpu_usage_seconds_total{"
-                    + selector
-                    + "}[5m])) / sum(kube_pod_container_resource_limits{"
-                    + selector
-                    + ',resource="cpu",unit="core"})'
-                ),
                 "ram_used_bytes": self._query(
                     "sum(container_memory_working_set_bytes{" + selector + "})"
                 ),
             }
-            if instance_id.startswith("gpu"):
+            if gpu_count > 0:
                 gpu_selector = (
                     f'namespace="inference",inference_instance="{instance_id}",'
                     f'pod=~"{pod}"'
                 )
                 samples.update(
                     {
-                        "gpu_utilization_percent": self._query(
-                            "avg(DCGM_FI_DEV_GPU_UTIL{" + gpu_selector + "})"
-                        ),
                         "vram_used_bytes": self._query(
                             "sum(DCGM_FI_DEV_FB_USED{" + gpu_selector + "}) * 1048576"
                         ),
@@ -81,33 +70,23 @@ class PrometheusInferenceMetrics:
             else:
                 samples.update(
                     {
-                        "gpu_utilization_percent": (None, None),
                         "vram_used_bytes": (None, None),
                         "vram_total_bytes": (None, None),
                     }
                 )
             now = self._clock()
             values: dict[str, dict[str, object]] = {}
-            timestamps = []
             for name, (value, timestamp) in samples.items():
                 if timestamp is None or value is None:
                     values[name] = _metric(None, "unavailable")
                 elif timestamp > now + 5 or not math.isfinite(value):
                     values[name] = _metric(None, "unavailable")
                 else:
-                    timestamps.append(timestamp)
                     status: MetricStatus = (
                         "stale" if now - timestamp > self._stale_after else "available"
                     )
                     values[name] = _metric(value, status)
-            sampled_at = (
-                datetime.fromtimestamp(max(timestamps), timezone.utc).isoformat()
-                if timestamps
-                else None
-            )
-            instances.append(
-                {"instance_id": instance_id, **values, "sampled_at": sampled_at}
-            )
+            instances.append({"instance_id": instance_id, **values})
         return {"instances": instances}
 
     def _query(self, expression: str) -> tuple[float | None, float | None]:

@@ -140,6 +140,15 @@ script refuses to replace active or nonterminal Jobs. A stale Lease after an
 interrupted runner requires an operator to verify the holder is gone before
 removing that Lease.
 
+The dev Job selects `dev-025-028`, applying migrations 025, 026, 027, and 028
+in order. Migration 026 safely replaces its named constraints on retry, so the
+ordered profile can be rerun if a later migration fails. Migration 027 checks
+existing context sizes and aborts transactionally if any exceed the new
+CPU/GPU-specific limits. Before retrying that blocked Job, inspect the affected
+instances and lower each context to its supported limit through the management
+portal; then rerun the dev migration Job. The Job does not run migrations 001-024
+in this dev profile.
+
 Each service builds its PostgreSQL URL from the shared ConfigMap and its own
 Secret-backed password. Complete database URLs are not stored in Secrets. The
 environment database-config files retain the same explicit internal host and

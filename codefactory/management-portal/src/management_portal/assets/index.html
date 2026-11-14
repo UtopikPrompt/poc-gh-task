@@ -15,17 +15,19 @@
             <div class="header-top">
                 <h1>Codefactory workflow state</h1>
                 <div class="header-actions">
-                    <button id="refresh" type="button">Refresh</button>
                     <form action="/auth/logout" method="post"><button type="submit">Sign out</button></form>
                 </div>
             </div>
             <nav class="primary-nav" aria-label="Primary navigation">
                 <a href="/" aria-current="page">Dashboard</a>
-                <a href="/settings">LangGraph</a>
                 <a href="/inference">Inference</a>
+                <a href="/settings">LangGraph</a>
             </nav>
         </header>
-        <p id="live-status" role="status" aria-live="polite">Starting live monitoring...</p>
+        <div class="dashboard-status">
+            <p id="live-status" role="status" aria-live="polite">Starting live monitoring...</p>
+            <button id="refresh" type="button">Refresh</button>
+        </div>
         <section aria-labelledby="execution-heading">
             <h2 id="execution-heading">LangGraph executions</h2>
             <p id="execution-message" role="status" aria-live="polite">Loading executions...</p>

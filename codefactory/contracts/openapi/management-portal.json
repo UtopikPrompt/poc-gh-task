@@ -630,6 +630,38 @@
                 }
             }
         },
+        "/api/inference-model-downloads/active": {
+            "get": {
+                "operationId": "getOwnerActiveModelDownloadStatus",
+                "description": "Owner-only recovery endpoint. Returns only the active global download requested by this signed-in GitHub owner; it never exposes another owner's shared request.",
+                "security": [
+                    {
+                        "portalSession": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Owner-scoped active download, or null when none is active",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/PortalModelDownloadActiveResponse"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    },
+                    "403": {
+                        "description": "Verified GitHub Organization Owner role required"
+                    },
+                    "503": {
+                        "$ref": "#/components/responses/Unavailable"
+                    }
+                }
+            }
+        },
         "/api/inference-model-downloads/{request_id}": {
             "get": {
                 "operationId": "getInferenceModelDownloadStatus",
@@ -679,7 +711,7 @@
         "/api/inference-metrics": {
             "get": {
                 "operationId": "getInferenceMetrics",
-                "description": "Returns per-instance CPU, RAM, GPU utilization, and VRAM metrics with explicit available, stale, and unavailable states.",
+                "description": "Returns per-instance RAM and VRAM metrics with explicit available, stale, and unavailable states.",
                 "security": [
                     {
                         "portalSession": []
@@ -876,7 +908,8 @@
                     "context_size": {
                         "type": "integer",
                         "minimum": 512,
-                        "maximum": 2147483647
+                        "maximum": 131072,
+                        "description": "The profile ceiling is 65,536 tokens for CPU-only and 131,072 for GPU or hybrid workloads. These accepted ceilings do not guarantee runtime capacity or model-native context length."
                     }
                 },
                 "additionalProperties": false
@@ -893,7 +926,7 @@
                 "properties": {
                     "instance_id": {
                         "type": "string",
-                        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+                        "pattern": "^[a-z2-7]{10}$"
                     },
                     "gpu_count": {
                         "type": "integer",
@@ -917,7 +950,8 @@
                     "context_size": {
                         "type": "integer",
                         "minimum": 512,
-                        "maximum": 2147483647
+                        "maximum": 131072,
+                        "description": "The profile ceiling is 65,536 tokens for CPU-only and 131,072 for GPU or hybrid workloads. These accepted ceilings do not guarantee runtime capacity or model-native context length."
                     },
                     "threads": {
                         "type": [
@@ -944,6 +978,25 @@
                             "required": [
                                 "memory_request_gib"
                             ]
+                        }
+                    },
+                    {
+                        "if": {
+                            "properties": {
+                                "gpu_count": {
+                                    "const": 0
+                                }
+                            },
+                            "required": [
+                                "gpu_count"
+                            ]
+                        },
+                        "then": {
+                            "properties": {
+                                "context_size": {
+                                    "maximum": 65536
+                                }
+                            }
                         }
                     }
                 ],
@@ -1017,7 +1070,7 @@
                             "context_size": {
                                 "type": "integer",
                                 "minimum": 512,
-                                "maximum": 2147483647
+                                "maximum": 131072
                             },
                             "threads": {
                                 "type": [
@@ -1066,15 +1119,39 @@
                                     "null"
                                 ],
                                 "enum": [
-                                    "Inference workload reconciliation failed; check the inference controller and retry.",
                                     "Inference runtime could not allocate memory for this context. Reduce context size or provide more runtime memory, then recreate the instance.",
                                     "Insufficient CPU is available on eligible nodes. Lower the CPU thread request and recreate the workload.",
                                     "Insufficient memory is available on eligible nodes. Lower the RAM request and recreate the workload.",
+                                    "Inference workload is waiting for CPU, memory, or GPU capacity; retrying automatically.",
+                                    "Inference controller is temporarily unavailable; retrying automatically.",
+                                    "Inference workload could not be reconciled after 5 attempts. Check Kubernetes capacity and controller health, then delete and recreate the instance.",
+                                    "Inference workload configuration or runtime failed. Review the selected model and resources, then delete and recreate the instance.",
                                     null
                                 ],
                                 "maxLength": 200
                             }
                         },
+                        "allOf": [
+                            {
+                                "if": {
+                                    "properties": {
+                                        "gpu_count": {
+                                            "const": 0
+                                        }
+                                    },
+                                    "required": [
+                                        "gpu_count"
+                                    ]
+                                },
+                                "then": {
+                                    "properties": {
+                                        "context_size": {
+                                            "maximum": 65536
+                                        }
+                                    }
+                                }
+                            }
+                        ],
                         "additionalProperties": false
                     },
                     "version": {
@@ -1208,6 +1285,25 @@
                 },
                 "additionalProperties": false
             },
+            "PortalModelDownloadActiveResponse": {
+                "type": "object",
+                "required": [
+                    "request"
+                ],
+                "properties": {
+                    "request": {
+                        "oneOf": [
+                            {
+                                "$ref": "#/components/schemas/PortalModelDownloadRecord"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ]
+                    }
+                },
+                "additionalProperties": false
+            },
             "PortalMetricValue": {
                 "type": "object",
                 "required": [
@@ -1244,25 +1340,16 @@
                             "type": "object",
                             "required": [
                                 "instance_id",
-                                "cpu_utilization_percent",
                                 "ram_used_bytes",
-                                "gpu_utilization_percent",
                                 "vram_used_bytes",
-                                "vram_total_bytes",
-                                "sampled_at"
+                                "vram_total_bytes"
                             ],
                             "properties": {
                                 "instance_id": {
                                     "type": "string",
                                     "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
                                 },
-                                "cpu_utilization_percent": {
-                                    "$ref": "#/components/schemas/PortalMetricValue"
-                                },
                                 "ram_used_bytes": {
-                                    "$ref": "#/components/schemas/PortalMetricValue"
-                                },
-                                "gpu_utilization_percent": {
                                     "$ref": "#/components/schemas/PortalMetricValue"
                                 },
                                 "vram_used_bytes": {
@@ -1270,13 +1357,6 @@
                                 },
                                 "vram_total_bytes": {
                                     "$ref": "#/components/schemas/PortalMetricValue"
-                                },
-                                "sampled_at": {
-                                    "type": [
-                                        "string",
-                                        "null"
-                                    ],
-                                    "format": "date-time"
                                 }
                             },
                             "additionalProperties": false
